@@ -55,8 +55,11 @@ swift test
 # 构建当前架构 Release .app
 bash scripts/build_app.sh
 
-# 构建 Apple Silicon + Intel 通用包
-bash scripts/build_app.sh --universal
+# 构建 Apple Silicon + Intel 通用包（可选同时打包 .dmg / .zip 与 SHA256SUMS.txt）
+bash scripts/build_app.sh --universal --zip --dmg
+
+# 本地一键构建并上传 GitHub Release（无需排队线上 Actions）
+bash scripts/release_local.sh v0.0.1 --upload
 ```
 
 打包产物位于 `dist/FlClashRuleManager.app`。图标由 `scripts/generate_icon.swift` 自动生成。

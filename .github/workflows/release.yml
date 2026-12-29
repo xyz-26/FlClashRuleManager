@@ -1,9 +1,12 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.0.1)'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -14,6 +17,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
 
       - name: Show Swift version
         run: swift --version
@@ -21,29 +26,28 @@ jobs:
       - name: Run unit tests
         run: swift test
 
-      - name: Build universal release app bundle
-        run: VERSION="${GITHUB_REF_NAME#v}" bash scripts/build_app.sh --universal
+      - name: Build universal app, dmg, zip, and checksums
+        env:
+          VERSION_TAG: ${{ inputs.tag }}
+        run: VERSION="${VERSION_TAG#v}" bash scripts/build_app.sh --universal --zip --dmg
 
       - name: Verify universal architectures and code signature
         run: |
           lipo -info dist/FlClashRuleManager.app/Contents/MacOS/FlClashRuleManager
           codesign --verify --deep --strict dist/FlClashRuleManager.app
 
-      - name: Package zip and checksums
-        run: |
-          cd dist
-          ZIP_NAME="FlClashRuleManager-${GITHUB_REF_NAME}-macos-universal.zip"
-          ditto -c -k --sequesterRsrc --keepParent FlClashRuleManager.app "$ZIP_NAME"
-          shasum -a 256 "$ZIP_NAME" > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_TAG: ${{ inputs.tag }}
         run: |
-          ZIP_NAME="FlClashRuleManager-${GITHUB_REF_NAME}-macos-universal.zip"
-          gh release create "$GITHUB_REF_NAME" \
-            "dist/$ZIP_NAME" \
-            "dist/SHA256SUMS.txt" \
-            --title "FlClashRuleManager ${GITHUB_REF_NAME}" \
-            --generate-notes
+          DMG="dist/FlClashRuleManager-${VERSION_TAG}-macos-universal.dmg"
+          ZIP="dist/FlClashRuleManager-${VERSION_TAG}-macos-universal.zip"
+          SUM="dist/SHA256SUMS.txt"
+          if gh release view "$VERSION_TAG" >/dev/null 2>&1; then
+            gh release upload "$VERSION_TAG" --clobber "$DMG" "$ZIP" "$SUM"
+          else
+            gh release create "$VERSION_TAG" "$DMG" "$ZIP" "$SUM" \
+              --title "FlClashRuleManager ${VERSION_TAG}" \
+              --generate-notes
+          fi

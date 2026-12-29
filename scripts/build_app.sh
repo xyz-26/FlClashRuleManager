@@ -7,12 +7,16 @@ VERSION="${VERSION:-0.0.1}"
 BUILD_NUMBER="${BUILD_NUMBER:-1}"
 BUNDLE_ID="${BUNDLE_ID:-io.github.flclash-rule-manager}"
 UNIVERSAL=0
+MAKE_ZIP=0
+MAKE_DMG=0
 
 for arg in "$@"; do
     case "$arg" in
         --universal) UNIVERSAL=1 ;;
+        --zip) MAKE_ZIP=1 ;;
+        --dmg) MAKE_DMG=1 ;;
         -h|--help)
-            echo "Usage: $0 [--universal]"
+            echo "Usage: $0 [--universal] [--zip] [--dmg]"
             echo "Env: VERSION=0.0.1 BUILD_NUMBER=1 BUNDLE_ID=io.github.flclash-rule-manager"
             exit 0
             ;;
@@ -30,6 +34,7 @@ CONTENTS="$APP_BUNDLE/Contents"
 cd "$ROOT_DIR"
 
 if [ "$UNIVERSAL" -eq 1 ]; then
+    ARCH_LABEL="universal"
     echo "==> Building universal release binary (arm64 + x86_64)..."
     swift build -c release --arch arm64
     swift build -c release --arch x86_64
@@ -38,7 +43,8 @@ if [ "$UNIVERSAL" -eq 1 ]; then
     lipo -create "$ARM_BIN" "$X86_BIN" -output "$ROOT_DIR/.build/$APP_NAME-universal"
     BINARY_PATH="$ROOT_DIR/.build/$APP_NAME-universal"
 else
-    echo "==> Building release binary (host arch)..."
+    ARCH_LABEL="$(uname -m)"
+    echo "==> Building release binary ($ARCH_LABEL)..."
     swift build -c release
     BINARY_PATH="$ROOT_DIR/.build/release/$APP_NAME"
 fi
@@ -95,5 +101,43 @@ EOF
 echo "==> Ad-hoc signing app bundle..."
 codesign --force --deep --sign - "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
+
+ARTIFACTS=()
+BASE_NAME="${APP_NAME}-v${VERSION}-macos-${ARCH_LABEL}"
+
+if [ "$MAKE_ZIP" -eq 1 ]; then
+    ZIP_NAME="${BASE_NAME}.zip"
+    ZIP_PATH="$DIST_DIR/$ZIP_NAME"
+    echo "==> Packaging $ZIP_PATH..."
+    rm -f "$ZIP_PATH"
+    ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
+    ARTIFACTS+=("$ZIP_NAME")
+fi
+
+if [ "$MAKE_DMG" -eq 1 ]; then
+    DMG_NAME="${BASE_NAME}.dmg"
+    DMG_PATH="$DIST_DIR/$DMG_NAME"
+    STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/${APP_NAME}-dmg.XXXXXX")"
+    trap 'rm -rf "$STAGE_DIR"' EXIT
+    echo "==> Packaging $DMG_PATH..."
+    ditto "$APP_BUNDLE" "$STAGE_DIR/$APP_NAME.app"
+    ln -s /Applications "$STAGE_DIR/Applications"
+    rm -f "$DMG_PATH"
+    /usr/bin/hdiutil create \
+        -volname "${APP_NAME} v${VERSION}" \
+        -srcfolder "$STAGE_DIR" \
+        -ov -format UDZO \
+        "$DMG_PATH"
+    /usr/bin/hdiutil verify "$DMG_PATH"
+    rm -rf "$STAGE_DIR"
+    trap - EXIT
+    ARTIFACTS+=("$DMG_NAME")
+fi
+
+if [ "${#ARTIFACTS[@]}" -gt 0 ]; then
+    echo "==> Writing $DIST_DIR/SHA256SUMS.txt..."
+    (cd "$DIST_DIR" && shasum -a 256 "${ARTIFACTS[@]}" > SHA256SUMS.txt)
+    cat "$DIST_DIR/SHA256SUMS.txt"
+fi
 
 echo "==> Done: $APP_BUNDLE"
