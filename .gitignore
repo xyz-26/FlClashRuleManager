@@ -1,0 +1,26 @@
+# SwiftPM & Xcode / build outputs
+.build/
+.swiftpm/
+DerivedData/
+dist/
+*.xcodeproj/
+*.xcworkspace/
+*.xcuserstate
+
+# Packaging & archives
+*.zip
+*.dmg
+*.pkg
+
+# Local backups, logs & runtime data
+*.bak.*
+*.log
+*.tmp
+rules.json
+
+# Editor & OS files
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~

@@ -1,0 +1,49 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build universal release app bundle
+        run: VERSION="${GITHUB_REF_NAME#v}" bash scripts/build_app.sh --universal
+
+      - name: Verify universal architectures and code signature
+        run: |
+          lipo -info dist/FlClashRuleManager.app/Contents/MacOS/FlClashRuleManager
+          codesign --verify --deep --strict dist/FlClashRuleManager.app
+
+      - name: Package zip and checksums
+        run: |
+          cd dist
+          ZIP_NAME="FlClashRuleManager-${GITHUB_REF_NAME}-macos-universal.zip"
+          ditto -c -k --sequesterRsrc --keepParent FlClashRuleManager.app "$ZIP_NAME"
+          shasum -a 256 "$ZIP_NAME" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ZIP_NAME="FlClashRuleManager-${GITHUB_REF_NAME}-macos-universal.zip"
+          gh release create "$GITHUB_REF_NAME" \
+            "dist/$ZIP_NAME" \
+            "dist/SHA256SUMS.txt" \
+            --title "FlClashRuleManager ${GITHUB_REF_NAME}" \
+            --generate-notes
