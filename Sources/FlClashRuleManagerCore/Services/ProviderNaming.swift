@@ -1,11 +1,73 @@
 import Foundation
 
 public enum ProviderNaming {
+    public static let defaultNodeSlotCount = 16
+    public static let defaultProbeSlotCount = 4
+    public static let slotGroupPrefix = "FRM-Slot-"
+    public static let slotProviderPrefix = "frm-slot-"
+    public static let probeGroupPrefix = "FRM-Probe-"
+    public static let probeListenerPrefix = "frm-probe-"
+    public static let probeBasePort = 17901
+
     public static let builtInIds: [String: String] = [
         "REJECT-DROP": "frm-reject-drop",
         "REJECT": "frm-reject",
         "DIRECT": "frm-direct"
     ]
+
+    public static func slotGroupName(index: Int) -> String {
+        "\(slotGroupPrefix)\(index)"
+    }
+
+    public static func slotProviderId(index: Int) -> String {
+        "\(slotProviderPrefix)\(index)"
+    }
+
+    public static func slotIndex(fromProviderId id: String) -> Int? {
+        guard id.hasPrefix(slotProviderPrefix) else { return nil }
+        let suffix = id.dropFirst(slotProviderPrefix.count)
+        guard let idx = Int(suffix), idx >= 1 else { return nil }
+        return idx
+    }
+
+    public static func isInternalSlotGroup(_ name: String) -> Bool {
+        name.hasPrefix(slotGroupPrefix)
+    }
+
+    public static func isInternalSlotProvider(_ id: String) -> Bool {
+        id.hasPrefix(slotProviderPrefix)
+    }
+
+    public static func probeGroupName(index: Int) -> String {
+        "\(probeGroupPrefix)\(index)"
+    }
+
+    public static func probeListenerName(index: Int) -> String {
+        "\(probeListenerPrefix)\(index)"
+    }
+
+    public static func probePort(index: Int) -> Int {
+        probeBasePort + index - 1
+    }
+
+    public static func probeProxyURL(index: Int) -> String {
+        "http://127.0.0.1:\(probePort(index: index))"
+    }
+
+    public static func probeIndex(fromGroupName name: String) -> Int? {
+        guard name.hasPrefix(probeGroupPrefix) else { return nil }
+        let suffix = name.dropFirst(probeGroupPrefix.count)
+        guard let idx = Int(suffix), idx >= 1 else { return nil }
+        return idx
+    }
+
+    public static func isInternalProbeGroup(_ name: String) -> Bool {
+        name.hasPrefix(probeGroupPrefix)
+    }
+
+    public static func isInternalGroup(_ name: String) -> Bool {
+        isInternalSlotGroup(name) || isInternalProbeGroup(name)
+    }
 
     /// Standard 32-bit FNV-1a over UTF-8 bytes, formatted as 8 lowercase hex characters.
     public static func fnv1a32Hex(_ string: String) -> String {
@@ -162,15 +224,32 @@ public enum ProviderNaming {
     }
 
     /// Generates a self-contained ES2019-compatible FlClash JS override script (no TextEncoder/Node globals).
-    public static func generateBridgeScript(rulesetsDir: String, bucketOrder: [String]) -> String {
+    /// Injects built-ins, a fixed pool of hidden `FRM-Slot-1..N` selector groups for zero-restart single-node routing,
+    /// hidden `FRM-Probe-1..M` selector groups with loopback-only HTTP listeners for silent concurrent probing,
+    /// and all user proxy groups.
+    public static func generateBridgeScript(
+        rulesetsDir: String,
+        bucketOrder: [String],
+        nodeSlotCount: Int = defaultNodeSlotCount,
+        probeSlotCount: Int = defaultProbeSlotCount
+    ) -> String {
+        let clampedSlotCount = max(1, nodeSlotCount)
+        let clampedProbeCount = max(0, probeSlotCount)
         let dirLiteral = jsStringLiteral(rulesetsDir)
         let orderLiteral = jsStringArrayLiteral(bucketOrder)
 
         return """
         // 由 FlClashRuleManager 自动生成，请勿手动修改 ID 算法。
-        // 在 FlClash 中绑定到当前订阅的「扩展脚本」即可实现本地 RULE-SET 零重启热更新。
+        // 在 FlClash 中绑定到当前订阅的「扩展脚本」即可实现本地 RULE-SET 与单节点槽位零重启热更新。
         const FRM_RULESETS_DIR = \(dirLiteral);
         const FRM_BUCKET_ORDER = \(orderLiteral);
+        const FRM_NODE_SLOT_COUNT = \(clampedSlotCount);
+        const FRM_PROBE_SLOT_COUNT = \(clampedProbeCount);
+        const FRM_SLOT_GROUP_PREFIX = "FRM-Slot-";
+        const FRM_SLOT_PROVIDER_PREFIX = "frm-slot-";
+        const FRM_PROBE_GROUP_PREFIX = "FRM-Probe-";
+        const FRM_PROBE_LISTENER_PREFIX = "frm-probe-";
+        const FRM_PROBE_BASE_PORT = \(probeBasePort);
         const FRM_BUILT_INS = {
           "REJECT-DROP": "frm-reject-drop",
           "REJECT": "frm-reject",
@@ -225,14 +304,34 @@ public enum ProviderNaming {
           return "frm-g-" + frmFnv1a32Hex(trimmed);
         }
 
+        function frmIsSlotGroup(name) {
+          return typeof name === "string" && name.indexOf(FRM_SLOT_GROUP_PREFIX) === 0;
+        }
+
+        function frmIsProbeGroup(name) {
+          return typeof name === "string" && name.indexOf(FRM_PROBE_GROUP_PREFIX) === 0;
+        }
+
+        function frmIsInternalGroup(name) {
+          return frmIsSlotGroup(name) || frmIsProbeGroup(name);
+        }
+
+        function frmIsProbeListener(name) {
+          return typeof name === "string" && name.indexOf(FRM_PROBE_LISTENER_PREFIX) === 0;
+        }
+
         const main = (config) => {
           if (!config || typeof config !== "object") return config;
 
-          const groupNames = Array.isArray(config["proxy-groups"])
-            ? config["proxy-groups"]
-                .map((g) => (g && typeof g.name === "string" ? g.name.trim() : ""))
-                .filter((name) => name.length > 0)
-            : [];
+          const rawGroups = Array.isArray(config["proxy-groups"]) ? config["proxy-groups"] : [];
+          const userGroups = rawGroups.filter((g) => {
+            if (!g || typeof g.name !== "string") return true;
+            return !frmIsInternalGroup(g.name.trim());
+          });
+
+          const groupNames = userGroups
+            .map((g) => (g && typeof g.name === "string" ? g.name.trim() : ""))
+            .filter((name) => name.length > 0);
 
           const nodeNames = Array.isArray(config["proxies"])
             ? config["proxies"]
@@ -240,43 +339,117 @@ public enum ProviderNaming {
                 .filter((name) => name.length > 0)
             : [];
 
-          const available = {
+          const slotProxies = ["DIRECT"];
+          const seenProxy = { "DIRECT": true };
+          for (let i = 0; i < nodeNames.length; i++) {
+            const n = nodeNames[i];
+            if (!seenProxy[n]) {
+              seenProxy[n] = true;
+              slotProxies.push(n);
+            }
+          }
+
+          const probeProxies = ["DIRECT"];
+          const seenProbeProxy = { "DIRECT": true };
+          for (let i = 0; i < groupNames.length; i++) {
+            const g = groupNames[i];
+            if (!seenProbeProxy[g]) {
+              seenProbeProxy[g] = true;
+              probeProxies.push(g);
+            }
+          }
+          for (let i = 0; i < nodeNames.length; i++) {
+            const n = nodeNames[i];
+            if (!seenProbeProxy[n]) {
+              seenProbeProxy[n] = true;
+              probeProxies.push(n);
+            }
+          }
+
+          const slotGroups = [];
+          for (let i = 1; i <= FRM_NODE_SLOT_COUNT; i++) {
+            slotGroups.push({
+              name: FRM_SLOT_GROUP_PREFIX + i,
+              type: "select",
+              hidden: true,
+              proxies: slotProxies.slice()
+            });
+          }
+
+          const probeGroups = [];
+          for (let i = 1; i <= FRM_PROBE_SLOT_COUNT; i++) {
+            probeGroups.push({
+              name: FRM_PROBE_GROUP_PREFIX + i,
+              type: "select",
+              hidden: true,
+              proxies: probeProxies.slice()
+            });
+          }
+          config["proxy-groups"] = userGroups.concat(slotGroups).concat(probeGroups);
+
+          const existingListeners = Array.isArray(config["listeners"]) ? config["listeners"] : [];
+          const userListeners = existingListeners.filter((l) => {
+            if (!l || typeof l.name !== "string") return true;
+            return !frmIsProbeListener(l.name.trim());
+          });
+          const probeListeners = [];
+          for (let i = 1; i <= FRM_PROBE_SLOT_COUNT; i++) {
+            probeListeners.push({
+              name: FRM_PROBE_LISTENER_PREFIX + i,
+              type: "http",
+              port: FRM_PROBE_BASE_PORT + i - 1,
+              listen: "127.0.0.1",
+              proxy: FRM_PROBE_GROUP_PREFIX + i
+            });
+          }
+          config["listeners"] = userListeners.concat(probeListeners);
+
+          const builtInAvailable = {
             "REJECT-DROP": true,
             "REJECT": true,
             "DIRECT": true
           };
+          const userGroupAvailable = {};
           for (let i = 0; i < groupNames.length; i++) {
-            available[groupNames[i]] = true;
-          }
-          for (let i = 0; i < nodeNames.length; i++) {
-            available[nodeNames[i]] = true;
+            userGroupAvailable[groupNames[i]] = true;
           }
 
-          const seen = {};
-          const orderedTargets = [];
-          const pushTarget = (target) => {
-            const name = String(target || "").trim();
-            if (!name || seen[name] || !available[name]) return;
-            seen[name] = true;
-            orderedTargets.push(name);
+          const seenBuiltIn = {};
+          const orderedBuiltIns = [];
+          const pushBuiltIn = (target) => {
+            const name = String(target || "").trim().toUpperCase();
+            if (!name || seenBuiltIn[name] || !builtInAvailable[name]) return;
+            seenBuiltIn[name] = true;
+            orderedBuiltIns.push(name);
           };
 
-          // Mount built-ins, proxy groups, and only those individual nodes explicitly referenced in FRM_BUCKET_ORDER.
+          const seenGroup = {};
+          const orderedGroups = [];
+          const pushGroup = (target) => {
+            const name = String(target || "").trim();
+            if (!name || frmIsInternalGroup(name) || seenGroup[name] || !userGroupAvailable[name]) return;
+            seenGroup[name] = true;
+            orderedGroups.push(name);
+          };
+
           for (let i = 0; i < FRM_BUCKET_ORDER.length; i++) {
-            pushTarget(FRM_BUCKET_ORDER[i]);
+            const item = String(FRM_BUCKET_ORDER[i] || "").trim();
+            if (builtInAvailable[item.toUpperCase()]) {
+              pushBuiltIn(item);
+            } else if (userGroupAvailable[item]) {
+              pushGroup(item);
+            }
           }
-          pushTarget("REJECT-DROP");
-          pushTarget("REJECT");
-          pushTarget("DIRECT");
+          pushBuiltIn("REJECT-DROP");
+          pushBuiltIn("REJECT");
+          pushBuiltIn("DIRECT");
           for (let i = 0; i < groupNames.length; i++) {
-            pushTarget(groupNames[i]);
+            pushGroup(groupNames[i]);
           }
 
           config["rule-providers"] = config["rule-providers"] || {};
           const injectedRules = [];
-          for (let i = 0; i < orderedTargets.length; i++) {
-            const target = orderedTargets[i];
-            const id = frmProviderId(target);
+          const attachTarget = (id, target) => {
             config["rule-providers"][id] = {
               type: "file",
               behavior: "classical",
@@ -284,6 +457,19 @@ public enum ProviderNaming {
               path: FRM_RULESETS_DIR + "/" + id + ".yaml"
             };
             injectedRules.push("RULE-SET," + id + "," + target);
+          };
+
+          // Priority: built-in safety rules -> hidden single-node slots -> user proxy groups -> existing subscription rules
+          for (let i = 0; i < orderedBuiltIns.length; i++) {
+            const t = orderedBuiltIns[i];
+            attachTarget(frmProviderId(t), t);
+          }
+          for (let i = 1; i <= FRM_NODE_SLOT_COUNT; i++) {
+            attachTarget(FRM_SLOT_PROVIDER_PREFIX + i, FRM_SLOT_GROUP_PREFIX + i);
+          }
+          for (let i = 0; i < orderedGroups.length; i++) {
+            const t = orderedGroups[i];
+            attachTarget(frmProviderId(t), t);
           }
 
           const existingRules = Array.isArray(config.rules) ? config.rules : [];

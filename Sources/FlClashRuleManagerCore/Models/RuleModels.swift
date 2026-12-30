@@ -266,6 +266,11 @@ public struct PersistedConfig: Codable, Equatable {
     public var appRules: [AppRule]
     public var generalRules: [GeneralRule]
     public var closeAffectedConnectionsOnApply: Bool
+    public var probeProxyOverride: String
+    public var unlockTestsCustomPath: String
+    public var unlockTestsCustomDownloadURL: String
+    public var nodeSlotCount: Int
+    public var nodeSlotAssignments: [String: Int]
 
     enum CodingKeys: String, CodingKey {
         case controllerURL
@@ -274,6 +279,11 @@ public struct PersistedConfig: Codable, Equatable {
         case appRules
         case generalRules
         case closeAffectedConnectionsOnApply
+        case probeProxyOverride
+        case unlockTestsCustomPath
+        case unlockTestsCustomDownloadURL
+        case nodeSlotCount
+        case nodeSlotAssignments
     }
 
     public init(
@@ -282,7 +292,12 @@ public struct PersistedConfig: Codable, Equatable {
         bucketOrder: [String] = PersistedConfig.defaultBuiltInTargets,
         appRules: [AppRule] = [],
         generalRules: [GeneralRule] = [],
-        closeAffectedConnectionsOnApply: Bool = true
+        closeAffectedConnectionsOnApply: Bool = true,
+        probeProxyOverride: String = "",
+        unlockTestsCustomPath: String = "",
+        unlockTestsCustomDownloadURL: String = "",
+        nodeSlotCount: Int = ProviderNaming.defaultNodeSlotCount,
+        nodeSlotAssignments: [String: Int] = [:]
     ) {
         self.controllerURL = controllerURL
         self.controllerSecret = controllerSecret
@@ -290,6 +305,11 @@ public struct PersistedConfig: Codable, Equatable {
         self.appRules = appRules
         self.generalRules = generalRules
         self.closeAffectedConnectionsOnApply = closeAffectedConnectionsOnApply
+        self.probeProxyOverride = probeProxyOverride
+        self.unlockTestsCustomPath = unlockTestsCustomPath
+        self.unlockTestsCustomDownloadURL = unlockTestsCustomDownloadURL
+        self.nodeSlotCount = max(1, nodeSlotCount)
+        self.nodeSlotAssignments = nodeSlotAssignments
     }
 
     public init(from decoder: Decoder) throws {
@@ -300,6 +320,12 @@ public struct PersistedConfig: Codable, Equatable {
         self.appRules = try c.decodeIfPresent([AppRule].self, forKey: .appRules) ?? []
         self.generalRules = try c.decodeIfPresent([GeneralRule].self, forKey: .generalRules) ?? []
         self.closeAffectedConnectionsOnApply = try c.decodeIfPresent(Bool.self, forKey: .closeAffectedConnectionsOnApply) ?? true
+        self.probeProxyOverride = try c.decodeIfPresent(String.self, forKey: .probeProxyOverride) ?? ""
+        self.unlockTestsCustomPath = try c.decodeIfPresent(String.self, forKey: .unlockTestsCustomPath) ?? ""
+        self.unlockTestsCustomDownloadURL = try c.decodeIfPresent(String.self, forKey: .unlockTestsCustomDownloadURL) ?? ""
+        let decodedSlotCount = try c.decodeIfPresent(Int.self, forKey: .nodeSlotCount) ?? ProviderNaming.defaultNodeSlotCount
+        self.nodeSlotCount = max(1, decodedSlotCount)
+        self.nodeSlotAssignments = try c.decodeIfPresent([String: Int].self, forKey: .nodeSlotAssignments) ?? [:]
     }
 }
 

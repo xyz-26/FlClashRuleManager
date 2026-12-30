@@ -31,6 +31,56 @@ public struct ProxyTargets: Sendable, Equatable {
     }
 }
 
+public struct ProxyGroupDetail: Identifiable, Sendable, Equatable {
+    public var id: String { name }
+    public let name: String
+    public let type: String
+    public let now: String?
+    public let all: [String]
+
+    public init(name: String, type: String, now: String?, all: [String]) {
+        self.name = name
+        self.type = type
+        self.now = now
+        self.all = all
+    }
+}
+
+public struct ClashRuntimeInfo: Sendable, Equatable {
+    public let mode: String
+    public let mixedPort: Int
+    public let httpPort: Int
+    public let socksPort: Int
+    public let activeExitChain: [String]
+    public let activeNodeName: String
+
+    public init(
+        mode: String,
+        mixedPort: Int,
+        httpPort: Int,
+        socksPort: Int,
+        activeExitChain: [String],
+        activeNodeName: String
+    ) {
+        self.mode = mode
+        self.mixedPort = mixedPort
+        self.httpPort = httpPort
+        self.socksPort = socksPort
+        self.activeExitChain = activeExitChain
+        self.activeNodeName = activeNodeName
+    }
+
+    public var defaultHTTPProxyURL: String? {
+        if mixedPort > 0 {
+            return "http://127.0.0.1:\(mixedPort)"
+        }
+        if httpPort > 0 {
+            return "http://127.0.0.1:\(httpPort)"
+        }
+        return nil
+    }
+}
+
 public struct ClashControllerClient {
     public let baseURL: String
     public let secret: String
@@ -100,6 +150,70 @@ public struct ClashControllerClient {
         return (obj["version"] as? String) ?? "unknown"
     }
 
+    public func fetchRuntimeInfo() async throws -> ClashRuntimeInfo {
+        let cfgReq = try makeRequest(path: "/configs")
+        let prxReq = try makeRequest(path: "/proxies")
+
+        async let cfgResult = perform(cfgReq)
+        async let prxResult = perform(prxReq)
+
+        let (cfgData, _) = try await cfgResult
+        let (prxData, _) = try await prxResult
+
+        guard let cfgObj = try? JSONSerialization.jsonObject(with: cfgData) as? [String: Any],
+              let prxObj = try? JSONSerialization.jsonObject(with: prxData) as? [String: Any],
+              let proxies = prxObj["proxies"] as? [String: [String: Any]] else {
+            throw ClashControllerError.invalidResponse
+        }
+
+        let mode = (cfgObj["mode"] as? String) ?? "unknown"
+        let mixedPort = (cfgObj["mixed-port"] as? NSNumber)?.intValue ?? 0
+        let httpPort = (cfgObj["port"] as? NSNumber)?.intValue ?? 0
+        let socksPort = (cfgObj["socks-port"] as? NSNumber)?.intValue ?? 0
+
+        var startGroup: String?
+        if mode.lowercased() == "global", proxies["GLOBAL"] != nil {
+            startGroup = "GLOBAL"
+        } else {
+            let candidates = proxies.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            for name in candidates {
+                if Self.ignoredNames.contains(name) || ProviderNaming.isInternalGroup(name) { continue }
+                guard let info = proxies[name] else { continue }
+                let type = (info["type"] as? String)?.lowercased() ?? ""
+                if type == "selector", let now = info["now"] as? String, !now.isEmpty {
+                    startGroup = name
+                    break
+                }
+            }
+            if startGroup == nil, proxies["GLOBAL"] != nil {
+                startGroup = "GLOBAL"
+            }
+        }
+
+        var chain: [String] = []
+        var visited: Set<String> = []
+        var current = startGroup
+        while let name = current, !name.isEmpty, chain.count < 8, visited.insert(name).inserted {
+            chain.append(name)
+            guard let info = proxies[name],
+                  let next = info["now"] as? String,
+                  !next.isEmpty else {
+                break
+            }
+            current = next
+        }
+        let activeNodeName = chain.last ?? ""
+
+        return ClashRuntimeInfo(
+            mode: mode,
+            mixedPort: mixedPort,
+            httpPort: httpPort,
+            socksPort: socksPort,
+            activeExitChain: chain,
+            activeNodeName: activeNodeName
+        )
+    }
+
     public func fetchProxyTargets() async throws -> ProxyTargets {
         let req = try makeRequest(path: "/proxies")
         let (data, _) = try await perform(req)
@@ -111,7 +225,7 @@ public struct ClashControllerClient {
         var groups: [String] = []
         var nodes: [String] = []
         for (name, info) in proxies {
-            if Self.ignoredNames.contains(name) {
+            if Self.ignoredNames.contains(name) || ProviderNaming.isInternalGroup(name) {
                 continue
             }
             let type = (info["type"] as? String)?.lowercased() ?? ""
@@ -133,6 +247,68 @@ public struct ClashControllerClient {
 
     public func fetchProxyGroups() async throws -> [String] {
         try await fetchProxyTargets().groups
+    }
+
+    public func fetchProxyGroupDetails() async throws -> (groups: [ProxyGroupDetail], probeSlotIndices: [Int]) {
+        let req = try makeRequest(path: "/proxies")
+        let (data, _) = try await perform(req)
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let proxies = obj["proxies"] as? [String: [String: Any]] else {
+            throw ClashControllerError.invalidResponse
+        }
+
+        var groups: [ProxyGroupDetail] = []
+        var probeIndices: [Int] = []
+
+        for (name, info) in proxies {
+            if let pIdx = ProviderNaming.probeIndex(fromGroupName: name) {
+                probeIndices.append(pIdx)
+                continue
+            }
+            if Self.ignoredNames.contains(name) || ProviderNaming.isInternalGroup(name) {
+                continue
+            }
+            let type = (info["type"] as? String)?.lowercased() ?? ""
+            if Self.ignoredTypes.contains(type) {
+                continue
+            }
+            let rawAll = info["all"] as? [String] ?? []
+            if Self.groupTypes.contains(type) || !rawAll.isEmpty {
+                let cleanedAll = rawAll.filter { !ProviderNaming.isInternalGroup($0) }
+                let now = info["now"] as? String
+                groups.append(ProxyGroupDetail(name: name, type: type, now: now, all: cleanedAll))
+            }
+        }
+
+        groups.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        probeIndices.sort()
+        return (groups, probeIndices)
+    }
+
+    public func fetchSlotSelections() async throws -> [String: String] {
+        let req = try makeRequest(path: "/proxies")
+        let (data, _) = try await perform(req)
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let proxies = obj["proxies"] as? [String: [String: Any]] else {
+            throw ClashControllerError.invalidResponse
+        }
+        var result: [String: String] = [:]
+        for (name, info) in proxies where ProviderNaming.isInternalSlotGroup(name) {
+            if let now = info["now"] as? String {
+                result[name] = now
+            }
+        }
+        return result
+    }
+
+    public func selectProxy(group: String, node: String) async throws {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?")
+        let encoded = group.addingPercentEncoding(withAllowedCharacters: allowed) ?? group
+        var req = try makeRequest(path: "/proxies/\(encoded)", method: "PUT")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["name": node], options: [])
+        _ = try await perform(req)
     }
 
     public func fetchRuleProviders() async throws -> [RuleProviderInfo] {

@@ -6,7 +6,9 @@ A lightweight, zero-dependency native macOS SwiftUI companion for **FlClash** th
 
 ## ✨ 核心特性
 
-- **零重启热更新**：通过 `PUT /providers/rules/frm-*` 即时刷新规则，并自动镜像到 FlClash 解析后的哈希路径。
+- **概览首页**：启动默认展示连接状态、可点击统计卡片、最近一次出口健康度摘要与快捷入口。
+- **零重启热更新与单节点槽位池**：通过 `PUT /providers/rules/frm-*` 即时刷新规则，并内置隐藏单节点槽位（`FRM-Slot-1..16`），切换单节点规则目标无需重启 FlClash。
+- **主动节点检测与本地缓存**：支持 `快速`（分流与地区一致性）与 `详细`（可选用户自行下载的 `oneclickvirt/UnlockTests`，Apache-2.0）双模式，支持策略组后台无感并发批量检测（颜色点图例 + 点击展开详情），并提供按节点本地缓存、最后检测时间与过期提示（纯被动缓存，启动不自动发请求）。
 - **可视化应用选择器**：自动扫描 `/Applications`、`~/Applications`、`/System/Applications`（自动解析软链真实路径，显示高清原生图标），支持多选批量添加与命令行二进制选择。
 - **按需挂载订阅节点**：可搜索选择内置策略（`DIRECT` / `REJECT` / `REJECT-DROP`）、策略组，以及订阅里的任意具体节点（仅挂载规则实际引用到的节点，避免膨胀）。
 - **单应用复合规则**：支持全部 6 种 `PROCESS-*` 模式，可叠加 `AND` / `NOT` 子条件（含 `DOMAIN*`、`IP-CIDR`、`IP-CIDR6`、`DST-PORT`、`NETWORK`）。
@@ -49,8 +51,8 @@ FlClashRuleManager (SwiftUI)
 需要 macOS 13+ 与 Swift 5.9+：
 
 ```bash
-# 运行单元测试（需要完整 Xcode / XCTest）
-swift test
+# 运行单元测试（支持 Command Line Tools Swift 6+，无需安装完整 Xcode）
+bash scripts/test_local.sh
 
 # 构建当前架构 Release .app
 bash scripts/build_app.sh
@@ -59,7 +61,7 @@ bash scripts/build_app.sh
 bash scripts/build_app.sh --universal --zip --dmg
 
 # 本地一键构建并上传 GitHub Release（无需排队线上 Actions）
-bash scripts/release_local.sh v0.0.1 --upload
+bash scripts/release_local.sh v0.1.0 --upload
 ```
 
 打包产物位于 `dist/FlClashRuleManager.app`。图标由 `scripts/generate_icon.swift` 自动生成。

@@ -5,17 +5,19 @@ import FlClashRuleManagerCore
 @main
 struct FlClashRuleManagerApp: App {
     @StateObject private var store = RuleStore()
+    @StateObject private var probeStore = NodeProbeStore()
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
         WindowGroup("FlClash 规则管理器") {
-            MainView(store: store)
+            MainView(store: store, probeStore: probeStore)
                 .frame(minWidth: 960, minHeight: 620)
                 .onAppear {
                     appDelegate.store = store
                 }
                 .task {
                     await store.refreshControllerState(showStatus: false)
+                    await probeStore.refreshContext(ruleStore: store)
                 }
         }
         .defaultSize(width: 1100, height: 700)
@@ -36,7 +38,10 @@ struct FlClashRuleManagerApp: App {
                 Divider()
 
                 Button("刷新 FlClash 状态") {
-                    Task { await store.refreshControllerState(showStatus: true) }
+                    Task {
+                        await store.refreshControllerState(showStatus: true)
+                        await probeStore.refreshContext(ruleStore: store)
+                    }
                 }
                 .keyboardShortcut("r", modifiers: .command)
             }

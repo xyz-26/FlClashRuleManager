@@ -59,11 +59,15 @@ public struct AutoBindResult: Sendable {
     public let controllerURL: String
     public let secret: String
     public let controllerWasAutoConfigured: Bool
+    public let flClashAppURL: URL
+    public let previousPIDs: Set<pid_t>
 }
 
 public struct UnbindResult: Sendable {
     public let backupPath: String
     public let unboundProfileCount: Int
+    public let flClashAppURL: URL
+    public let previousPIDs: Set<pid_t>
 }
 
 public enum FlClashAutoBinder {
@@ -324,7 +328,10 @@ public enum FlClashAutoBinder {
 
     // MARK: - One-Click Auto Bind
 
-    public static func bindBridgeScript(bridgeScriptContent: String) throws -> AutoBindResult {
+    public static func bindBridgeScript(
+        bridgeScriptContent: String,
+        relaunchAfterModify: Bool = true
+    ) throws -> AutoBindResult {
         let fm = FileManager.default
         let flDir = flClashDataDirectory
         let dbURL = flDir.appendingPathComponent("database.sqlite")
@@ -347,6 +354,7 @@ public enum FlClashAutoBinder {
             throw FlClashAutoBinderError.unsupportedSchema("profiles 表缺少 script_id 列")
         }
         let hasExtendType = profileCols.contains("extend_type")
+        let hasTrustInbounds = profileCols.contains("trust_inbounds")
 
         let requiredScriptCols: Set<String> = ["id", "label", "last_update_time", "url", "order"]
         let scriptCols = try scriptsTableColumns(databasePath: dbURL.path)
@@ -357,7 +365,8 @@ public enum FlClashAutoBinder {
             )
         }
 
-        let wasRunning = isFlClashRunning() || isFlClashCoreRunning()
+        let oldPIDs = currentFlClashPIDs()
+        let wasRunning = !oldPIDs.isEmpty || isFlClashCoreRunning()
         try quitFlClashStrictly()
 
         // Timestamped backups before modifying database.sqlite or preferences.
@@ -385,9 +394,14 @@ public enum FlClashAutoBinder {
             try bridgeScriptContent.write(to: scriptURL, atomically: true, encoding: .utf8)
 
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-            let updateSQL = hasExtendType
-                ? "UPDATE profiles SET extend_type = 'script', script_id = \(scriptId) WHERE script_id IS NULL OR script_id = \(scriptId);"
-                : "UPDATE profiles SET script_id = \(scriptId) WHERE script_id IS NULL OR script_id = \(scriptId);"
+            var setAssignments: [String] = ["script_id = \(scriptId)"]
+            if hasExtendType {
+                setAssignments.insert("extend_type = 'script'", at: 0)
+            }
+            if hasTrustInbounds {
+                setAssignments.append("trust_inbounds = 1")
+            }
+            let updateSQL = "UPDATE profiles SET \(setAssignments.joined(separator: ", ")) WHERE script_id IS NULL OR script_id = \(scriptId);"
 
             let sql = """
             BEGIN TRANSACTION;
@@ -409,8 +423,9 @@ public enum FlClashAutoBinder {
                 throw FlClashAutoBinderError.integrityCheckFailed(integrity)
             }
 
-            // Open FlClash in the foreground so the user can interact with it directly.
-            _ = runProcess(executable: "/usr/bin/open", arguments: ["-a", flClashAppURL.path])
+            if relaunchAfterModify {
+                relaunchFlClash(appURL: flClashAppURL)
+            }
 
             return AutoBindResult(
                 backupPath: backupURL.path,
@@ -419,7 +434,9 @@ public enum FlClashAutoBinder {
                 boundProfileCount: boundCount,
                 controllerURL: controllerSettings.controllerURL,
                 secret: controllerSettings.secret,
-                controllerWasAutoConfigured: controllerSettings.wasModified
+                controllerWasAutoConfigured: controllerSettings.wasModified,
+                flClashAppURL: flClashAppURL,
+                previousPIDs: oldPIDs
             )
         } catch {
             // Auto-rollback DB and prefs on any failure.
@@ -429,7 +446,7 @@ public enum FlClashAutoBinder {
                 CFPreferencesAppSynchronize(domain)
             }
             if wasRunning {
-                _ = runProcess(executable: "/usr/bin/open", arguments: ["-a", flClashAppURL.path])
+                relaunchFlClash(appURL: flClashAppURL)
             }
             throw error
         }
@@ -437,7 +454,7 @@ public enum FlClashAutoBinder {
 
     // MARK: - One-Click Unbind (Symmetrical Cleanup)
 
-    public static func unbindFromFlClash() throws -> UnbindResult {
+    public static func unbindFromFlClash(relaunchAfterModify: Bool = true) throws -> UnbindResult {
         let fm = FileManager.default
         let flDir = flClashDataDirectory
         let dbURL = flDir.appendingPathComponent("database.sqlite")
@@ -461,7 +478,8 @@ public enum FlClashAutoBinder {
             throw FlClashAutoBinderError.unsupportedSchema("scripts 表缺少 id 列")
         }
 
-        let wasRunning = isFlClashRunning() || isFlClashCoreRunning()
+        let oldPIDs = currentFlClashPIDs()
+        let wasRunning = !oldPIDs.isEmpty || isFlClashCoreRunning()
         try quitFlClashStrictly()
 
         let formatter = DateFormatter()
@@ -495,23 +513,109 @@ public enum FlClashAutoBinder {
             }
 
             try? fm.removeItem(at: scriptURL)
-            // Open FlClash in the foreground so the user can interact with it directly.
-            _ = runProcess(executable: "/usr/bin/open", arguments: ["-a", flClashAppURL.path])
+            if relaunchAfterModify {
+                relaunchFlClash(appURL: flClashAppURL)
+            }
 
             return UnbindResult(
                 backupPath: backupURL.path,
-                unboundProfileCount: unboundCount
+                unboundProfileCount: unboundCount,
+                flClashAppURL: flClashAppURL,
+                previousPIDs: oldPIDs
             )
         } catch {
             restoreDatabase(from: backupURL, to: dbURL)
             if wasRunning {
-                _ = runProcess(executable: "/usr/bin/open", arguments: ["-a", flClashAppURL.path])
+                relaunchFlClash(appURL: flClashAppURL)
             }
             throw error
         }
     }
 
     // MARK: - Process Helpers (Deadlock-Free Pipe Draining)
+
+    @MainActor
+    public static func launchFlClashInForeground(
+        appURL: URL,
+        excludingPIDs: Set<pid_t> = []
+    ) async -> Bool {
+        // Give LaunchServices a moment to finish tearing down the previous instance.
+        try? await Task.sleep(nanoseconds: 600_000_000)
+
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        config.createsNewApplicationInstance = false
+
+        do {
+            let app = try await NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+            if !excludingPIDs.contains(app.processIdentifier) {
+                app.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                if currentFlClashPIDs().contains(app.processIdentifier) {
+                    return true
+                }
+            }
+        } catch {
+            // Fall through to `/usr/bin/open` fallbacks below.
+        }
+
+        if let pid = await waitForNewFlClashPID(excludingPIDs: excludingPIDs, maxAttempts: 7, intervalNs: 300_000_000) {
+            NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
+            return true
+        }
+
+        // Fallback 1: standard `open -a`
+        _ = runProcess(executable: "/usr/bin/open", arguments: ["-a", appURL.path])
+        if let pid = await waitForNewFlClashPID(excludingPIDs: excludingPIDs, maxAttempts: 7, intervalNs: 300_000_000) {
+            NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
+            return true
+        }
+
+        // Fallback 2: force a fresh instance `open -n -a`
+        _ = runProcess(executable: "/usr/bin/open", arguments: ["-n", "-a", appURL.path])
+        if let pid = await waitForNewFlClashPID(excludingPIDs: excludingPIDs, maxAttempts: 7, intervalNs: 300_000_000) {
+            NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
+            return true
+        }
+
+        return false
+    }
+
+    private static func waitForNewFlClashPID(
+        excludingPIDs: Set<pid_t>,
+        maxAttempts: Int,
+        intervalNs: UInt64
+    ) async -> pid_t? {
+        for _ in 0..<maxAttempts {
+            let pids = currentFlClashPIDs().subtracting(excludingPIDs)
+            if let pid = pids.first {
+                return pid
+            }
+            try? await Task.sleep(nanoseconds: intervalNs)
+        }
+        return nil
+    }
+
+    private static func currentFlClashPIDs() -> Set<pid_t> {
+        let res = runProcess(executable: "/usr/bin/pgrep", arguments: ["-u", String(getuid()), "-x", "FlClash"])
+        guard res.status == 0 else { return [] }
+        let pids = res.stdout
+            .split(whereSeparator: \.isNewline)
+            .compactMap { pid_t($0.trimmingCharacters(in: .whitespaces)) }
+        return Set(pids)
+    }
+
+    private static func relaunchFlClash(appURL: URL) {
+        Thread.sleep(forTimeInterval: 0.6)
+        let first = runProcess(executable: "/usr/bin/open", arguments: ["-a", appURL.path])
+        if first.status == 0 {
+            for _ in 0..<5 {
+                if isFlClashRunning() { return }
+                Thread.sleep(forTimeInterval: 0.3)
+            }
+        }
+        _ = runProcess(executable: "/usr/bin/open", arguments: ["-n", "-a", appURL.path])
+    }
 
     private static func quitFlClashStrictly() throws {
         NSRunningApplication.runningApplications(withBundleIdentifier: flClashBundleId).forEach {
@@ -539,10 +643,7 @@ public enum FlClashAutoBinder {
     }
 
     private static func isFlClashRunning() -> Bool {
-        if !NSRunningApplication.runningApplications(withBundleIdentifier: flClashBundleId).isEmpty {
-            return true
-        }
-        return runProcess(executable: "/usr/bin/pgrep", arguments: ["-u", String(getuid()), "-x", "FlClash"]).status == 0
+        !currentFlClashPIDs().isEmpty
     }
 
     private static func isFlClashCoreRunning() -> Bool {

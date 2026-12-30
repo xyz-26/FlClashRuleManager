@@ -8,8 +8,11 @@ public final class RuleStore: ObservableObject {
     @Published public var availableProxyGroups: [String] = []
     @Published public var availableNodes: [String] = []
     @Published public var mountedProviders: [RuleProviderInfo] = []
+    @Published public var mountedSlotCount: Int = 0
+    @Published public var overflowSingleNodeTargets: [String] = []
     @Published public var unmountedRuleTargets: [String] = []
     @Published public var isControllerConnected = false
+    @Published public private(set) var controllerRefreshGeneration: Int = 0
     @Published public var controllerVersion: String = ""
     @Published public var connections: [ClashConnection] = []
     @Published public var hasUnsavedChanges = false
@@ -116,21 +119,39 @@ public final class RuleStore: ObservableObject {
         setStatus("已导入备份配置（已保留本机控制器连接设置），点击「应用并热更新」使其生效", isError: false)
     }
 
-    // MARK: - Targets & Buckets
+    // MARK: - Targets, Buckets & Hidden Node Slots
+
+    private func isSingleNodeTargetName(_ target: String) -> Bool {
+        let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if PersistedConfig.defaultBuiltInTargets.contains(trimmed.uppercased()) {
+            return false
+        }
+        if ProviderNaming.isInternalSlotGroup(trimmed) {
+            return false
+        }
+        if availableProxyGroups.contains(trimmed) {
+            return false
+        }
+        return availableNodes.contains(trimmed)
+    }
 
     public var allTargets: [String] {
         var result: [String] = []
         var seen: Set<String> = []
         func appendUnique(_ target: String) {
             let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { return }
+            guard !trimmed.isEmpty,
+                  !ProviderNaming.isInternalSlotGroup(trimmed),
+                  !isSingleNodeTargetName(trimmed),
+                  seen.insert(trimmed).inserted else { return }
             result.append(trimmed)
         }
         for target in config.bucketOrder { appendUnique(target) }
         for target in PersistedConfig.defaultBuiltInTargets { appendUnique(target) }
         for target in availableProxyGroups { appendUnique(target) }
-        for rule in config.appRules { appendUnique(rule.target) }
-        for rule in config.generalRules { appendUnique(rule.target) }
+        for rule in config.appRules where !isSingleNodeTargetName(rule.target) { appendUnique(rule.target) }
+        for rule in config.generalRules where !isSingleNodeTargetName(rule.target) { appendUnique(rule.target) }
         return result
     }
 
@@ -139,6 +160,58 @@ public final class RuleStore: ObservableObject {
         if merged != config.bucketOrder {
             config.bucketOrder = merged
         }
+    }
+
+    /// Collects distinct active single-node targets across enabled rules in deterministic order.
+    public func activeSingleNodeTargets() -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        func record(_ target: String) {
+            let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isSingleNodeTargetName(trimmed), seen.insert(trimmed).inserted else { return }
+            result.append(trimmed)
+        }
+        for rule in config.appRules where rule.enabled { record(rule.target) }
+        for rule in config.generalRules where rule.enabled { record(rule.target) }
+        return result.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    /// Deterministically reconciles `config.nodeSlotAssignments` so rules sharing the same node share 1 slot,
+    /// unused slots are reclaimed, and newly picked nodes grab the lowest free slot.
+    @discardableResult
+    public func reconcileNodeSlotAssignments() -> [String: Int] {
+        let activeNodes = activeSingleNodeTargets()
+        let activeSet = Set(activeNodes)
+        let capacity = max(1, max(config.nodeSlotCount, mountedSlotCount))
+
+        var updated: [String: Int] = [:]
+        var usedSlots: Set<Int> = []
+        for (node, slot) in config.nodeSlotAssignments {
+            guard activeSet.contains(node),
+                  slot >= 1, slot <= capacity,
+                  usedSlots.insert(slot).inserted else { continue }
+            updated[node] = slot
+        }
+
+        for node in activeNodes where updated[node] == nil {
+            if let freeSlot = (1...capacity).first(where: { !usedSlots.contains($0) }) {
+                updated[node] = freeSlot
+                usedSlots.insert(freeSlot)
+            }
+        }
+
+        if config.nodeSlotAssignments != updated {
+            config.nodeSlotAssignments = updated
+        }
+        return updated
+    }
+
+    public func slotIndex(forNode target: String) -> Int? {
+        config.nodeSlotAssignments[target.trimmingCharacters(in: .whitespacesAndNewlines)]
+    }
+
+    private func computeMountedSlotCount(from providers: [RuleProviderInfo]) -> Int {
+        providers.compactMap { ProviderNaming.slotIndex(fromProviderId: $0.name) }.max() ?? 0
     }
 
     public func moveBucket(from offsets: IndexSet, to destination: Int) {
@@ -170,7 +243,8 @@ public final class RuleStore: ObservableObject {
     public var generatedBridgeScript: String {
         ProviderNaming.generateBridgeScript(
             rulesetsDir: rulesetsDirectory.path,
-            bucketOrder: allTargets
+            bucketOrder: allTargets,
+            nodeSlotCount: config.nodeSlotCount
         )
     }
 
@@ -180,13 +254,13 @@ public final class RuleStore: ObservableObject {
             buckets[target] = []
         }
 
-        for rule in config.appRules where rule.enabled {
+        for rule in config.appRules where rule.enabled && !isSingleNodeTargetName(rule.target) {
             let line = ProviderNaming.classicalRuleLine(for: rule)
             guard !line.isEmpty else { continue }
             buckets[rule.target, default: []].append(line)
         }
 
-        for rule in config.generalRules where rule.enabled {
+        for rule in config.generalRules where rule.enabled && !isSingleNodeTargetName(rule.target) {
             let line = ProviderNaming.classicalRuleLine(for: rule)
             guard !line.isEmpty else { continue }
             buckets[rule.target, default: []].append(line)
@@ -195,22 +269,49 @@ public final class RuleStore: ObservableObject {
         return buckets
     }
 
+    public func generatedSlotRulesets() -> [Int: [String]] {
+        let assignments = reconcileNodeSlotAssignments()
+        let slotCap = max(1, max(config.nodeSlotCount, mountedSlotCount))
+        var slots: [Int: [String]] = [:]
+        for idx in 1...slotCap {
+            slots[idx] = []
+        }
+
+        for rule in config.appRules where rule.enabled && isSingleNodeTargetName(rule.target) {
+            let trimmed = rule.target.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let slot = assignments[trimmed], slot >= 1, slot <= slotCap else { continue }
+            let line = ProviderNaming.classicalRuleLine(for: rule)
+            guard !line.isEmpty else { continue }
+            slots[slot, default: []].append(line)
+        }
+
+        for rule in config.generalRules where rule.enabled && isSingleNodeTargetName(rule.target) {
+            let trimmed = rule.target.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let slot = assignments[trimmed], slot >= 1, slot <= slotCap else { continue }
+            let line = ProviderNaming.classicalRuleLine(for: rule)
+            guard !line.isEmpty else { continue }
+            slots[slot, default: []].append(line)
+        }
+
+        return slots
+    }
+
     @discardableResult
     public func writeLocalArtifacts() throws -> [String: String] {
         ensureDirectories()
+        _ = reconcileNodeSlotAssignments()
         try saveConfigToDisk()
 
         let buckets = generatedRulesetBuckets()
+        let slotBuckets = generatedSlotRulesets()
         let resolvedFlClashPaths = enableFlClashIntegration ? FlClashAutoBinder.resolvedFrmProviderPaths() : [:]
         let fm = FileManager.default
         var writtenIds: [String: String] = [:]
 
-        for (target, lines) in buckets {
-            let id = ProviderNaming.providerId(for: target)
+        func writeRuleset(id: String, lines: [String]) throws {
             let yaml = ProviderNaming.generateRulesetYAML(lines: lines)
             let fileURL = rulesetsDirectory.appendingPathComponent("\(id).yaml")
             try yaml.write(to: fileURL, atomically: true, encoding: .utf8)
-            writtenIds[target] = id
 
             // FlClash v0.9.x rewrites type:file provider paths into its hashed profile directory.
             // Mirror directly to that exact resolved path so PUT /providers/rules/<id> hot-reloads cleanly.
@@ -219,6 +320,18 @@ public final class RuleStore: ObservableObject {
                 try fm.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try yaml.write(to: targetURL, atomically: true, encoding: .utf8)
             }
+        }
+
+        for (target, lines) in buckets {
+            let id = ProviderNaming.providerId(for: target)
+            try writeRuleset(id: id, lines: lines)
+            writtenIds[target] = id
+        }
+
+        for (slotIdx, lines) in slotBuckets.sorted(by: { $0.key < $1.key }) {
+            let id = ProviderNaming.slotProviderId(index: slotIdx)
+            try writeRuleset(id: id, lines: lines)
+            writtenIds[ProviderNaming.slotGroupName(index: slotIdx)] = id
         }
 
         let script = generatedBridgeScript
@@ -230,27 +343,34 @@ public final class RuleStore: ObservableObject {
     // MARK: - Rule Mutations
 
     public func isNodeTarget(_ target: String) -> Bool {
-        if PersistedConfig.defaultBuiltInTargets.contains(target.uppercased()) {
-            return false
-        }
-        return !availableProxyGroups.contains(target) && availableNodes.contains(target)
+        isSingleNodeTargetName(target)
     }
 
     public func recomputeUnmountedTargets() {
-        let mountedIds = Set(mountedProviders.map { $0.name })
-        var missing: [String] = []
-        var seen: Set<String> = []
-        func check(_ target: String) {
-            let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { return }
-            let id = ProviderNaming.providerId(for: trimmed)
-            if !mountedIds.contains(id) {
-                missing.append(trimmed)
-            }
+        let assignments = reconcileNodeSlotAssignments()
+        let activeNodes = activeSingleNodeTargets()
+
+        guard !activeNodes.isEmpty else {
+            unmountedRuleTargets = []
+            overflowSingleNodeTargets = []
+            return
         }
-        for rule in config.appRules where rule.enabled { check(rule.target) }
-        for rule in config.generalRules where rule.enabled { check(rule.target) }
-        unmountedRuleTargets = missing
+
+        if mountedSlotCount == 0 {
+            // Still on a legacy bridge script with no hidden `frm-slot-*` pool mounted.
+            let mountedIds = Set(mountedProviders.map { $0.name })
+            let legacyMissing = activeNodes.filter { !mountedIds.contains(ProviderNaming.providerId(for: $0)) }
+            unmountedRuleTargets = legacyMissing
+            overflowSingleNodeTargets = []
+            return
+        }
+
+        let overflow = activeNodes.filter { node in
+            guard let slot = assignments[node] else { return true }
+            return slot > mountedSlotCount
+        }
+        overflowSingleNodeTargets = overflow
+        unmountedRuleTargets = overflow
     }
 
     private func markDirty() {
@@ -483,7 +603,10 @@ public final class RuleStore: ObservableObject {
 
     public func refreshControllerState(showStatus: Bool = false) async {
         isRefreshingController = true
-        defer { isRefreshingController = false }
+        defer {
+            isRefreshingController = false
+            controllerRefreshGeneration &+= 1
+        }
 
         let client = makeClient()
         do {
@@ -496,12 +619,13 @@ public final class RuleStore: ObservableObject {
             availableProxyGroups = targets.groups
             availableNodes = targets.nodes
             mountedProviders = providers.filter { $0.name.hasPrefix("frm-") }
+            mountedSlotCount = computeMountedSlotCount(from: mountedProviders)
             syncBucketOrderWithKnownTargets()
             recomputeUnmountedTargets()
 
             if showStatus {
                 setStatus(
-                    "已连接 FlClash (\(version))：发现 \(targets.groups.count) 个策略组、\(targets.nodes.count) 个节点，已挂载 \(mountedProviders.count) 个 frm-* 规则集",
+                    "已连接 FlClash (\(version))：\(targets.groups.count) 个策略组、\(targets.nodes.count) 个节点",
                     isError: false
                 )
             }
@@ -509,6 +633,8 @@ public final class RuleStore: ObservableObject {
             isControllerConnected = false
             controllerVersion = ""
             mountedProviders = []
+            mountedSlotCount = 0
+            overflowSingleNodeTargets = []
             unmountedRuleTargets = []
             if showStatus {
                 setStatus("连接失败：\(error.localizedDescription)（请确认已在 FlClash 中开启外部控制器）", isError: true)
@@ -516,12 +642,32 @@ public final class RuleStore: ObservableObject {
         }
     }
 
+    public func expandNodeSlotsAndRebind() async {
+        let needed = activeSingleNodeTargets().count
+        if needed > config.nodeSlotCount {
+            config.nodeSlotCount = max(config.nodeSlotCount + 8, needed)
+        } else if !overflowSingleNodeTargets.isEmpty {
+            config.nodeSlotCount = max(config.nodeSlotCount + 8, mountedSlotCount + overflowSingleNodeTargets.count)
+        }
+        try? saveConfigToDisk()
+        await autoBindToFlClash()
+    }
+
     public func applyAndHotReload() async {
         isApplying = true
-        defer { isApplying = false }
+        defer {
+            isApplying = false
+            controllerRefreshGeneration &+= 1
+        }
 
+        let client = makeClient()
         let writtenIds: [String: String]
         do {
+            if let targets = try? await client.fetchProxyTargets() {
+                availableProxyGroups = targets.groups
+                availableNodes = targets.nodes
+                syncBucketOrderWithKnownTargets()
+            }
             writtenIds = try writeLocalArtifacts()
             hasUnsavedChanges = false
         } catch {
@@ -529,18 +675,12 @@ public final class RuleStore: ObservableObject {
             return
         }
 
-        let client = makeClient()
         do {
             let providers = try await client.fetchRuleProviders()
             let mounted = providers.filter { $0.name.hasPrefix("frm-") }
             mountedProviders = mounted
+            mountedSlotCount = computeMountedSlotCount(from: mounted)
             isControllerConnected = true
-
-            if let targets = try? await client.fetchProxyTargets() {
-                availableProxyGroups = targets.groups
-                availableNodes = targets.nodes
-                syncBucketOrderWithKnownTargets()
-            }
             recomputeUnmountedTargets()
 
             if mounted.isEmpty {
@@ -551,8 +691,38 @@ public final class RuleStore: ObservableObject {
                 return
             }
 
-            var reloadedCount = 0
+            // Rewrite local artifacts once more if mountedSlotCount changed so mirrored paths stay exact.
+            _ = try? writeLocalArtifacts()
+
+            // Dynamically bind active single nodes to their hidden FRM-Slot-* selector groups (zero restart!).
+            let assignments = reconcileNodeSlotAssignments()
+            var boundNodes: [String] = []
+            var usedSlotIndices: Set<Int> = []
             var failures: [String] = []
+
+            if mountedSlotCount > 0 {
+                for (nodeName, slotIdx) in assignments.sorted(by: { $0.value < $1.value }) where slotIdx <= mountedSlotCount {
+                    usedSlotIndices.insert(slotIdx)
+                    do {
+                        try await client.selectProxy(
+                            group: ProviderNaming.slotGroupName(index: slotIdx),
+                            node: nodeName
+                        )
+                        boundNodes.append(nodeName)
+                    } catch {
+                        failures.append("槽位\(slotIdx)(\(nodeName)): \(error.localizedDescription)")
+                    }
+                }
+                // Best-effort reset of unused mounted slots to DIRECT.
+                for slotIdx in 1...mountedSlotCount where !usedSlotIndices.contains(slotIdx) {
+                    try? await client.selectProxy(
+                        group: ProviderNaming.slotGroupName(index: slotIdx),
+                        node: "DIRECT"
+                    )
+                }
+            }
+
+            var reloadedCount = 0
             for provider in mounted {
                 do {
                     try await client.reloadRuleProvider(id: provider.name)
@@ -564,6 +734,7 @@ public final class RuleStore: ObservableObject {
 
             if let refreshed = try? await client.fetchRuleProviders() {
                 mountedProviders = refreshed.filter { $0.name.hasPrefix("frm-") }
+                mountedSlotCount = computeMountedSlotCount(from: mountedProviders)
             }
             recomputeUnmountedTargets()
 
@@ -576,17 +747,30 @@ public final class RuleStore: ObservableObject {
                 lastAppliedGeneralRules = config.generalRules
             }
             let closedNote = closedCount > 0 ? "（已自动断开 \(closedCount) 条受影响旧连接）" : ""
+            let slotNote: String
+            if !boundNodes.isEmpty {
+                let preview = boundNodes.prefix(2).joined(separator: "、")
+                let suffix = boundNodes.count > 2 ? " 等 \(boundNodes.count) 个" : ""
+                slotNote = "，已生效单节点：\(preview)\(suffix)"
+            } else {
+                slotNote = ""
+            }
 
             if !failures.isEmpty {
                 setStatus("已热更新 \(reloadedCount) 个，失败 \(failures.count) 个（\(failures.first ?? "")）", isError: true)
-            } else if !unmountedRuleTargets.isEmpty {
+            } else if !overflowSingleNodeTargets.isEmpty {
+                setStatus(
+                    "已热更新 \(reloadedCount) 个规则集\(slotNote)\(closedNote)；另有 \(overflowSingleNodeTargets.count) 个单节点超出上限，请点击顶部「扩容并更新」。",
+                    isError: false
+                )
+            } else if !unmountedRuleTargets.isEmpty && mountedSlotCount == 0 {
                 let preview = unmountedRuleTargets.prefix(2).joined(separator: "、")
                 setStatus(
-                    "已保存并热更新 \(reloadedCount) 个规则集\(closedNote)；新选节点（\(preview)）尚未挂载，请点击顶部「立即挂载新节点」使其生效。",
+                    "已保存并热更新 \(reloadedCount) 个规则集\(closedNote)；升级一次配置脚本后即可免重启使用单节点（待生效：\(preview)）。",
                     isError: false
                 )
             } else {
-                setStatus("已保存并零重启热更新 \(reloadedCount) 个规则集\(closedNote)", isError: false)
+                setStatus("已保存并热更新\(slotNote)\(closedNote)", isError: false)
             }
         } catch {
             isControllerConnected = false
@@ -614,7 +798,10 @@ public final class RuleStore: ObservableObject {
             let result: AutoBindResult = try await withCheckedThrowingContinuation { continuation in
                 Self.binderQueue.async {
                     do {
-                        continuation.resume(returning: try FlClashAutoBinder.bindBridgeScript(bridgeScriptContent: script))
+                        continuation.resume(returning: try FlClashAutoBinder.bindBridgeScript(
+                            bridgeScriptContent: script,
+                            relaunchAfterModify: false
+                        ))
                     } catch {
                         continuation.resume(throwing: error)
                     }
@@ -626,10 +813,15 @@ public final class RuleStore: ObservableObject {
             config.controllerSecret = result.secret
             try? saveConfigToDisk()
 
-            // Wait up to 10s for FlClash controller to come back after relaunch.
+            let launched = await FlClashAutoBinder.launchFlClashInForeground(
+                appURL: result.flClashAppURL,
+                excludingPIDs: result.previousPIDs
+            )
+
+            // Wait up to 15s for FlClash controller to come back after relaunch.
             let client = makeClient()
             var connected = false
-            for _ in 0..<20 {
+            for _ in 0..<30 {
                 if (try? await client.fetchVersion()) != nil {
                     connected = true
                     break
@@ -637,19 +829,31 @@ public final class RuleStore: ObservableObject {
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
 
-            let controllerNote = result.controllerWasAutoConfigured ? "，并已自动开启 9090 与生成随机密钥" : ""
+            let controllerNote = result.controllerWasAutoConfigured ? "，并已开启控制器" : ""
             if connected {
+                // Give Mihomo a brief moment to finish initializing listeners & rule-providers.
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                await refreshControllerState(showStatus: false)
                 await applyAndHotReload()
                 setStatus(
-                    "已自动接入 FlClash（绑定 \(result.boundProfileCount) 个订阅\(controllerNote)）并完成热更新",
+                    "已升级并接入 FlClash（\(result.boundProfileCount) 个订阅\(controllerNote)），配置已自动生效",
                     isError: false
                 )
             } else {
-                setStatus(
-                    "已写入并绑定桥接脚本（\(result.boundProfileCount) 个订阅\(controllerNote)），已将 FlClash 打开到前台，启动代理后按 ⌘R 刷新即可。",
-                    isError: false
-                )
+                await refreshControllerState(showStatus: false)
+                if launched {
+                    setStatus(
+                        "已升级配置并重新拉起 FlClash\(controllerNote)。若 FlClash 未开启自动启动代理，请在窗口点击启动，返回本应用后会自动刷新。",
+                        isError: false
+                    )
+                } else {
+                    setStatus(
+                        "已升级配置\(controllerNote)，但自动拉起 FlClash 未成功，请手动打开 FlClash 并启动代理，返回后会自动刷新。",
+                        isError: true
+                    )
+                }
             }
+            controllerRefreshGeneration &+= 1
         } catch {
             setStatus("自动接入失败：\(error.localizedDescription)", isError: true)
         }
@@ -663,15 +867,20 @@ public final class RuleStore: ObservableObject {
             let result: UnbindResult = try await withCheckedThrowingContinuation { continuation in
                 Self.binderQueue.async {
                     do {
-                        continuation.resume(returning: try FlClashAutoBinder.unbindFromFlClash())
+                        continuation.resume(returning: try FlClashAutoBinder.unbindFromFlClash(relaunchAfterModify: false))
                     } catch {
                         continuation.resume(throwing: error)
                     }
                 }
             }
 
+            _ = await FlClashAutoBinder.launchFlClashInForeground(
+                appURL: result.flClashAppURL,
+                excludingPIDs: result.previousPIDs
+            )
+
             let client = makeClient()
-            for _ in 0..<20 {
+            for _ in 0..<24 {
                 if (try? await client.fetchVersion()) != nil {
                     break
                 }
@@ -679,7 +888,8 @@ public final class RuleStore: ObservableObject {
             }
 
             await refreshControllerState(showStatus: false)
-            setStatus("已解除 FlClash 绑定（还原 \(result.unboundProfileCount) 个订阅并备份数据库），已打开 FlClash 到前台", isError: false)
+            controllerRefreshGeneration &+= 1
+            setStatus("已解除 FlClash 绑定（还原 \(result.unboundProfileCount) 个订阅并备份数据库），已重新打开 FlClash", isError: false)
         } catch {
             setStatus("解除绑定失败：\(error.localizedDescription)", isError: true)
         }
@@ -724,18 +934,24 @@ public final class RuleStore: ObservableObject {
         let oldGeneralById = Dictionary(uniqueKeysWithValues: lastAppliedGeneralRules.map { ($0.id, $0) })
         let newGeneralById = Dictionary(uniqueKeysWithValues: config.generalRules.map { ($0.id, $0) })
         var affectedProviderIds: Set<String> = []
+        func recordAffectedProviderIds(for target: String) {
+            affectedProviderIds.insert(ProviderNaming.providerId(for: target))
+            if let slotIdx = config.nodeSlotAssignments[target.trimmingCharacters(in: .whitespacesAndNewlines)] {
+                affectedProviderIds.insert(ProviderNaming.slotProviderId(index: slotIdx))
+            }
+        }
         for (id, newRule) in newGeneralById {
             if let oldRule = oldGeneralById[id] {
                 if oldRule != newRule {
-                    affectedProviderIds.insert(ProviderNaming.providerId(for: oldRule.target))
-                    affectedProviderIds.insert(ProviderNaming.providerId(for: newRule.target))
+                    recordAffectedProviderIds(for: oldRule.target)
+                    recordAffectedProviderIds(for: newRule.target)
                 }
             } else {
-                affectedProviderIds.insert(ProviderNaming.providerId(for: newRule.target))
+                recordAffectedProviderIds(for: newRule.target)
             }
         }
         for (id, oldRule) in oldGeneralById where newGeneralById[id] == nil {
-            affectedProviderIds.insert(ProviderNaming.providerId(for: oldRule.target))
+            recordAffectedProviderIds(for: oldRule.target)
         }
 
         guard !affectedAppRules.isEmpty || !affectedProviderIds.isEmpty else {

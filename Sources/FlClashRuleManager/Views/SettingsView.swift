@@ -275,6 +275,18 @@ struct SettingsView: View {
                     }
                 }
                 .frame(maxHeight: 168)
+
+                Divider()
+
+                HStack(spacing: 6) {
+                    Image(systemName: "tray.full")
+                        .font(.caption2)
+                        .foregroundColor(.teal)
+                    Text("独立单节点规则：已启用免重启支持（当前使用 \(store.config.nodeSlotAssignments.count)/\(max(store.mountedSlotCount, store.config.nodeSlotCount)) 个不同节点）")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
+                }
             }
             .padding(8)
         } label: {

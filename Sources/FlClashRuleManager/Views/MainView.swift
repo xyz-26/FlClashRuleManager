@@ -2,27 +2,33 @@ import SwiftUI
 import FlClashRuleManagerCore
 
 enum SidebarItem: String, CaseIterable, Identifiable {
+    case overview
     case appRules
     case generalRules
     case connections
+    case nodeProbe
     case settings
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
+        case .overview: return "概览"
         case .appRules: return "应用规则"
         case .generalRules: return "通用规则"
         case .connections: return "实时连接"
+        case .nodeProbe: return "节点检测"
         case .settings: return "接入与设置"
         }
     }
 
     var systemImage: String {
         switch self {
+        case .overview: return "house"
         case .appRules: return "square.grid.2x2"
         case .generalRules: return "list.bullet.rectangle"
         case .connections: return "antenna.radiowaves.left.and.right"
+        case .nodeProbe: return "waveform.path.ecg"
         case .settings: return "gearshape"
         }
     }
@@ -30,7 +36,8 @@ enum SidebarItem: String, CaseIterable, Identifiable {
 
 struct MainView: View {
     @ObservedObject var store: RuleStore
-    @State private var selection: SidebarItem? = .appRules
+    @ObservedObject var probeStore: NodeProbeStore
+    @State private var selection: SidebarItem? = .overview
     @State private var showAutoBindConfirm = false
 
     private var needsSetup: Bool {
@@ -77,13 +84,22 @@ struct MainView: View {
                 }
 
                 Group {
-                    switch selection ?? .appRules {
+                    switch selection ?? .overview {
+                    case .overview:
+                        OverviewView(
+                            store: store,
+                            probeStore: probeStore,
+                            selection: $selection,
+                            onRequestAutoBind: { showAutoBindConfirm = true }
+                        )
                     case .appRules:
                         AppRulesView(store: store)
                     case .generalRules:
                         GeneralRulesView(store: store)
                     case .connections:
                         ConnectionsView(store: store)
+                    case .nodeProbe:
+                        NodeProbeView(ruleStore: store, probeStore: probeStore)
                     case .settings:
                         SettingsView(store: store)
                     }
@@ -91,20 +107,39 @@ struct MainView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .alert("确认自动接入 FlClash？", isPresented: $showAutoBindConfirm) {
-            Button("继续接入") {
-                Task { await store.autoBindToFlClash() }
+        .alert("确认更新 FlClash 桥接脚本？", isPresented: $showAutoBindConfirm) {
+            Button("继续") {
+                Task {
+                    if !store.overflowSingleNodeTargets.isEmpty {
+                        await store.expandNodeSlotsAndRebind()
+                    } else {
+                        await store.autoBindToFlClash()
+                    }
+                    await probeStore.refreshContext(ruleStore: store)
+                }
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("本操作会自动备份 FlClash 的 database.sqlite 与偏好设置，若未开启外部控制器将启用 127.0.0.1:9090 并生成随机密钥，绑定桥接脚本后重新打开 FlClash 到前台（不再修改 autoRun 设置）。")
+            Text("将自动备份 FlClash 配置并升级桥接脚本，完成后需要重新打开 FlClash。升级后日常切换任意单节点均无需再重启。")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            guard !store.isBinding && !store.isRefreshingController && !probeStore.isBusy else {
+                return
+            }
+            Task {
+                await store.refreshControllerState(showStatus: false)
+                await probeStore.refreshContext(ruleStore: store)
+            }
         }
         .toolbar {
             ToolbarItemGroup(placement: .automatic) {
                 controllerStatusPill
 
                 Button {
-                    Task { await store.refreshControllerState(showStatus: true) }
+                    Task {
+                        await store.refreshControllerState(showStatus: true)
+                        await probeStore.refreshContext(ruleStore: store)
+                    }
                 } label: {
                     if store.isRefreshingController {
                         ProgressView().controlSize(.small)
@@ -185,15 +220,20 @@ struct MainView: View {
     }
 
     private var unmountedNodesBanner: some View {
-        HStack(spacing: 12) {
+        let isOverflow = store.mountedSlotCount > 0 && !store.overflowSingleNodeTargets.isEmpty
+        return HStack(spacing: 12) {
             Image(systemName: "point.3.connected.trianglepath.dotted")
                 .font(.title3)
                 .foregroundColor(.teal)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("有 \(store.unmountedRuleTargets.count) 个新选节点尚未挂载到 FlClash")
+                Text(isOverflow
+                     ? "独立单节点规则数量已达上限（\(store.mountedSlotCount) 个）"
+                     : "升级一次配置脚本，之后切换单节点无需重启 FlClash")
                     .font(.callout.weight(.semibold))
-                Text(store.unmountedRuleTargets.prefix(3).joined(separator: "、"))
+                Text(isOverflow
+                     ? "超出上限的节点：\(store.overflowSingleNodeTargets.prefix(3).joined(separator: "、"))"
+                     : "待生效节点：\(store.unmountedRuleTargets.prefix(3).joined(separator: "、"))")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .lineLimit(1)
@@ -211,7 +251,7 @@ struct MainView: View {
                     } else {
                         Image(systemName: "wand.and.stars")
                     }
-                    Text(store.isBinding ? "正在挂载..." : "立即挂载新节点")
+                    Text(store.isBinding ? "正在更新..." : (isOverflow ? "扩容并更新" : "立即升级"))
                 }
             }
             .buttonStyle(.borderedProminent)
