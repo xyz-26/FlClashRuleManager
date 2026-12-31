@@ -124,6 +124,31 @@ struct RuleSerializationTests {
         #expect(ProviderNaming.matchesConnection(conn, rule: rule))
     }
 
+    @Test func cleanPastedPathAndMakeRuleFromPath() {
+        #expect(AppScanner.cleanPastedPath("  \"/Applications/My App.app\"  ") == "/Applications/My App.app")
+        #expect(AppScanner.cleanPastedPath("/Applications/My\\ App.app/Contents/MacOS/App") == "/Applications/My App.app/Contents/MacOS/App")
+
+        let appRule = AppScanner.makeRuleFromPath("\"/Applications/Telegram.app\"", target: "DIRECT")
+        #expect(appRule?.matchMode == .processPathWildcard)
+        #expect(appRule?.content == "/Applications/Telegram.app/*")
+        #expect(appRule?.displayName == "Telegram")
+
+        let dirRule = AppScanner.makeRuleFromPath("/opt/my-tools/", target: "DIRECT")
+        #expect(dirRule?.matchMode == .processPathWildcard)
+        #expect(dirRule?.content == "/opt/my-tools/*")
+        #expect(dirRule?.displayName == "my-tools")
+
+        let binRule = AppScanner.makeRuleFromPath("/usr/local/bin/mycli", target: "Proxy")
+        #expect(binRule?.matchMode == .processPath)
+        #expect(binRule?.content == "/usr/local/bin/mycli")
+        #expect(binRule?.displayName == "mycli")
+
+        let winRule = AppScanner.makeRuleFromPath("\"C:\\Program Files\\Foo\\bar.exe\"", target: "DIRECT")
+        #expect(winRule?.matchMode == .processPath)
+        #expect(winRule?.content == "C:\\Program Files\\Foo\\bar.exe")
+        #expect(winRule?.displayName == "bar")
+    }
+
     @Test func persistedConfigBackwardCompatibility() throws {
         let legacyJSON = #"{"controllerURL":"http://127.0.0.1:9090","controllerSecret":"","bucketOrder":["DIRECT"],"appRules":[],"generalRules":[]}"#
         let decoded = try JSONDecoder().decode(PersistedConfig.self, from: legacyJSON.data(using: .utf8)!)
@@ -463,5 +488,26 @@ struct RuleSerializationTests {
         let decoded = try JSONDecoder().decode(PersistedConfig.self, from: legacyJSON)
         #expect(decoded.nodeSlotCount == ProviderNaming.defaultNodeSlotCount)
         #expect(decoded.nodeSlotAssignments == [:])
+    }
+
+    @MainActor
+    @Test func corruptRulesJSONIsBackedUpNotOverwritten() throws {
+        let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("frm-corrupt-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let rulesURL = tmp.appendingPathComponent("rules.json")
+        let badContent = "{not-valid-json".data(using: .utf8)!
+        try badContent.write(to: rulesURL)
+
+        let store = RuleStore(dataDirectory: tmp, enableFlClashIntegration: false)
+        #expect(store.statusIsError)
+
+        let files = try FileManager.default.contentsOfDirectory(atPath: tmp.path)
+        let hasBackup = files.contains { $0.hasPrefix("rules.json.corrupt.") }
+        #expect(hasBackup)
+
+        let untouched = try Data(contentsOf: rulesURL)
+        #expect(untouched == badContent)
     }
 }

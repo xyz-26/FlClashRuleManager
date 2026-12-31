@@ -1,0 +1,65 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    background-color: #f5f5f7;
+    color: #1d1d1f;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    font-size: 13px;
+  }
+}
+
+.card {
+  @apply rounded-lg border border-black/[0.08] bg-white shadow-[0_1px_2px_rgba(0,0,0,0.03)];
+}
+
+.groupbox {
+  @apply rounded-lg border border-black/[0.08] bg-white/95 p-3.5 shadow-[0_1px_2px_rgba(0,0,0,0.03)];
+}
+
+.btn {
+  @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-black/[0.12] bg-white px-2.5 py-1 text-[12px] font-medium text-neutral-800 shadow-[0_1px_1px_rgba(0,0,0,0.03)] transition hover:bg-neutral-50 active:bg-neutral-100 disabled:cursor-not-allowed disabled:opacity-45;
+}
+
+.btn-primary {
+  @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-[#0064e0] bg-[#007aff] px-3 py-1 text-[12px] font-medium text-white shadow-[0_1px_2px_rgba(0,122,255,0.22)] transition hover:bg-[#006ce6] active:bg-[#005ec9] disabled:cursor-not-allowed disabled:opacity-45;
+}
+
+.btn-danger {
+  @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-[12px] font-medium text-red-700 transition hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-45;
+}
+
+.btn-sm {
+  @apply px-2 py-0.5 text-[11px];
+}
+
+.btn-ghost {
+  @apply inline-flex items-center justify-center rounded-md p-1 text-neutral-500 transition hover:bg-black/[0.05] hover:text-neutral-900 disabled:cursor-not-allowed disabled:opacity-40;
+}
+
+.input {
+  @apply w-full rounded-md border border-black/[0.14] bg-white px-2.5 py-1 text-[12px] text-neutral-900 placeholder:text-neutral-400 focus:border-[#007aff] focus:outline-none focus:ring-2 focus:ring-[#007aff]/20;
+}
+
+.select {
+  @apply rounded-md border border-black/[0.14] bg-white px-2 py-1 text-[12px] text-neutral-900 focus:border-[#007aff] focus:outline-none focus:ring-2 focus:ring-[#007aff]/20;
+}
+
+.segmented {
+  @apply inline-flex rounded-md border border-black/[0.08] bg-black/[0.05] p-0.5 text-[11px];
+}
+
+.segmented > button {
+  @apply rounded px-2.5 py-0.5 font-medium text-neutral-600 transition;
+}
+
+.segmented > button.active {
+  @apply bg-white text-neutral-900 shadow-[0_1px_2px_rgba(0,0,0,0.08)];
+}

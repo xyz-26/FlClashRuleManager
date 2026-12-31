@@ -126,7 +126,7 @@ struct SettingsView: View {
                     .controlSize(.small)
 
                     Button {
-                        _ = try? store.writeLocalArtifacts()
+                        try? FileManager.default.createDirectory(at: store.dataDirectory, withIntermediateDirectories: true)
                         NSWorkspace.shared.open(store.dataDirectory)
                     } label: {
                         Label("打开数据目录", systemImage: "folder")
@@ -323,7 +323,6 @@ struct SettingsView: View {
                         .font(.callout.weight(.medium))
                     Spacer()
                     Button {
-                        _ = try? store.writeLocalArtifacts()
                         let pb = NSPasteboard.general
                         pb.clearContents()
                         pb.setString(store.generatedBridgeScript, forType: .string)

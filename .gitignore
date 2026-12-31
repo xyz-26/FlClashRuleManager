@@ -7,6 +7,12 @@ dist/
 *.xcworkspace/
 *.xcuserstate
 
+# Windows Go + Web build outputs
+windows/web/node_modules/
+windows/internal/ui/dist/
+windows/*.exe
+windows/server.json
+
 # Packaging & archives
 *.zip
 *.dmg
@@ -14,6 +20,7 @@ dist/
 
 # Local backups, logs & runtime data
 *.bak.*
+rules.json.corrupt.*
 *.log
 *.tmp
 rules.json

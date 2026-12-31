@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.0]
+
+### Added
+- **Windows portable edition** (`windows/`): zero-CGO Go 1.23 backend (`modernc.org/sqlite`), embedded React 18 / TypeScript / Tailwind 3 / Vite 5 web UI aligned with the native macOS SwiftUI views, embedded multi-size app icon (`.ico` / PE `.syso` / favicon), Win32 system tray, and cross-platform packaging script (`scripts/build_windows.sh`).
+- **Smart Windows app discovery**: Desktop & Start Menu `.lnk` shortcut resolution (with noise filtering for uninstallers/help links/system tools), smart app root normalization (stripping version/wrapper leaf folders such as `app-x.y.z`, `[version]`, `Application`, `bin`), Task Manager-style `运行中进程` view (visible windows vs. background, PE `FileDescription`, parent-child grouping, noise toggle), dual folder-level / single-process selection, and protected system/shared directory guards.
+- **Manual file, folder & pasted-path rule creation** on both macOS and Windows (supports quoted paths, wildcards, `.app` bundles, and Windows `.lnk` shortcuts).
+- **3-state `find-process-mode` segmented control** (`关闭 / 按需 / 始终` for `off / strict / always`) in the `实时连接` toolbar on both macOS and Windows (in-memory hot switch via `PATCH /configs`, never restarts or modifies host FlClash config).
+- **Corrupt `rules.json` protection** on both macOS and Windows: backs up unparseable files to `rules.json.corrupt.<timestamp>` (`0600` permissions), surfaces an error banner, and skips overwriting on startup.
+- **Loading feedback** across Windows Web UI rule-add/save/pick/scan/preset actions and macOS `AppPickerSheet` app rescanning.
+- **Path-filtered CI & parallel multi-platform Release workflows** (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) adding `windows-latest` Go vet/test/build alongside `macos-15`.
+
+### Changed
+- `应用并热更新` toolbar button on both macOS and Windows is now muted gray when clean (still clickable to re-push) and prominent blue when there are unsaved changes, without the `*` asterisk.
+- Windows `FlClash` auto-binder now handles WAL-mode SQLite (`checkpoint` + `-wal`/`-shm` backup/restore) and ignores access-denied errors for SYSTEM-owned `FlClashCore.exe` in TUN mode; Windows `AutoBind` / `Unbind` / slot-expansion endpoints set `isBinding` synchronously to avoid UI polling races.
+- Fixed Windows `UnlockTests` (`ut`) download URL (release assets omit `.exe` suffix) and temp/backup executable naming (`ut.tmp.exe` / `ut.bak.exe`).
+- Fixed Windows Web UI `TargetPicker` clipping/mispositioning via viewport-clamped `createPortal` popover, hardened modal flex/grid layouts, and fixed a stale-closure overwrite bug in the `实时连接` 2-second auto-refresh interval.
+- Added automatic Command Line Tools SDK fallback (`MacOSX26*.sdk` when `MacOSX27*.sdk` lacks `SwiftUIMacros`) in `scripts/build_app.sh` and `scripts/test_local.sh`.
+
 ## [0.1.0]
 
 ### Added

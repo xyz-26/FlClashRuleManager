@@ -97,7 +97,7 @@ struct MainView: View {
                     case .generalRules:
                         GeneralRulesView(store: store)
                     case .connections:
-                        ConnectionsView(store: store)
+                        ConnectionsView(store: store, probeStore: probeStore)
                     case .nodeProbe:
                         NodeProbeView(ruleStore: store, probeStore: probeStore)
                     case .settings:
@@ -149,22 +149,38 @@ struct MainView: View {
                 }
                 .help("刷新 FlClash 连接状态、策略组与已挂载规则集 (⌘R)")
 
-                Button {
-                    Task { await store.applyAndHotReload() }
-                } label: {
-                    HStack(spacing: 5) {
-                        if store.isApplying {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: store.hasUnsavedChanges ? "bolt.fill" : "bolt")
-                        }
-                        Text(store.hasUnsavedChanges ? "应用并热更新*" : "应用并热更新")
+                if store.hasUnsavedChanges || store.isApplying {
+                    Button {
+                        Task { await store.applyAndHotReload() }
+                    } label: {
+                        applyToolbarButtonLabel
                     }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(store.isApplying)
+                    .help("存在未应用的改动，点击写入本地规则集并热更新 FlClash (⌘S)")
+                } else {
+                    Button {
+                        Task { await store.applyAndHotReload() }
+                    } label: {
+                        applyToolbarButtonLabel
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(store.isApplying)
+                    .help("当前无未应用改动，点击可重新写入并热更新 FlClash (⌘S)")
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(store.isApplying)
-                .help("写入本地规则集并热更新 FlClash (⌘S)")
             }
+        }
+    }
+
+    private var applyToolbarButtonLabel: some View {
+        HStack(spacing: 5) {
+            if store.isApplying {
+                ProgressView().controlSize(.small)
+            } else {
+                Image(systemName: store.hasUnsavedChanges ? "bolt.fill" : "bolt")
+            }
+            Text(store.isApplying ? "应用中..." : "应用并热更新")
         }
     }
 

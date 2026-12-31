@@ -4,15 +4,25 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.0.1)'
+        description: 'Release tag (e.g. v0.2.0)'
         required: true
         type: string
+      platform:
+        description: 'Target platform to release'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - macos
+          - windows
 
 permissions:
   contents: write
 
 jobs:
-  release:
+  build-macos:
+    if: inputs.platform == 'all' || inputs.platform == 'macos'
     runs-on: macos-15
     steps:
       - name: Checkout
@@ -20,13 +30,10 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
 
-      - name: Show Swift version
-        run: swift --version
-
       - name: Run unit tests
         run: swift test
 
-      - name: Build universal app, dmg, zip, and checksums
+      - name: Build universal app, dmg, zip
         env:
           VERSION_TAG: ${{ inputs.tag }}
         run: VERSION="${VERSION_TAG#v}" bash scripts/build_app.sh --universal --zip --dmg
@@ -36,18 +43,97 @@ jobs:
           lipo -info dist/FlClashRuleManager.app/Contents/MacOS/FlClashRuleManager
           codesign --verify --deep --strict dist/FlClashRuleManager.app
 
+      - name: Upload macOS release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: |
+            dist/FlClashRuleManager-${{ inputs.tag }}-macos-universal.dmg
+            dist/FlClashRuleManager-${{ inputs.tag }}-macos-universal.zip
+
+  build-windows:
+    if: inputs.platform == 'all' || inputs.platform == 'windows'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+          cache-dependency-path: windows/go.sum
+
+      - name: Build embedded Web UI
+        working-directory: windows/web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Run Go vet
+        working-directory: windows
+        run: go vet ./...
+
+      - name: Run Go unit tests
+        working-directory: windows
+        run: go test -v ./...
+
+      - name: Build and zip Windows amd64 executable
+        shell: pwsh
+        env:
+          CGO_ENABLED: '0'
+          VERSION_TAG: ${{ inputs.tag }}
+        run: |
+          $version = $env:VERSION_TAG.TrimStart('v')
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Push-Location windows
+          go build -trimpath -ldflags "-s -w -H windowsgui -X main.Version=$version" -o ..\dist\FlClashRuleManager.exe .\cmd\flclash-rule-manager
+          Pop-Location
+          Compress-Archive -Path dist\FlClashRuleManager.exe -DestinationPath "dist\FlClashRuleManager-$($env:VERSION_TAG)-windows-amd64.zip" -Force
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/FlClashRuleManager-${{ inputs.tag }}-windows-amd64.zip
+
+  publish:
+    needs: [build-macos, build-windows]
+    if: always() && (needs.build-macos.result == 'success' || needs.build-windows.result == 'success') && needs.build-macos.result != 'failure' && needs.build-windows.result != 'failure' && needs.build-macos.result != 'cancelled' && needs.build-windows.result != 'cancelled'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        working-directory: artifacts
+        run: sha256sum FlClashRuleManager-* > SHA256SUMS.txt
+
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION_TAG: ${{ inputs.tag }}
+        working-directory: artifacts
         run: |
-          DMG="dist/FlClashRuleManager-${VERSION_TAG}-macos-universal.dmg"
-          ZIP="dist/FlClashRuleManager-${VERSION_TAG}-macos-universal.zip"
-          SUM="dist/SHA256SUMS.txt"
           if gh release view "$VERSION_TAG" >/dev/null 2>&1; then
-            gh release upload "$VERSION_TAG" --clobber "$DMG" "$ZIP" "$SUM"
+            gh release upload "$VERSION_TAG" --clobber FlClashRuleManager-* SHA256SUMS.txt
           else
-            gh release create "$VERSION_TAG" "$DMG" "$ZIP" "$SUM" \
+            gh release create "$VERSION_TAG" FlClashRuleManager-* SHA256SUMS.txt \
               --title "FlClashRuleManager ${VERSION_TAG}" \
               --generate-notes
           fi

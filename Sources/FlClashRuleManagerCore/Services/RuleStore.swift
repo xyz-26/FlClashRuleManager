@@ -19,6 +19,7 @@ public final class RuleStore: ObservableObject {
     @Published public var isApplying = false
     @Published public var isBinding = false
     @Published public var isRefreshingController = false
+    @Published public var isRefreshingApps = false
     @Published public var statusMessage: String = ""
     @Published public var statusIsError = false
     @Published public private(set) var canUndoDelete = false
@@ -51,13 +52,15 @@ public final class RuleStore: ObservableObject {
         self.config = PersistedConfig()
 
         ensureDirectories()
-        loadConfigFromDisk()
-        if enableFlClashIntegration {
+        let loadFailed = loadConfigFromDisk()
+        if enableFlClashIntegration && !loadFailed {
             autoFillControllerFromFlClashIfNeeded()
         }
         syncBucketOrderWithKnownTargets()
-        if enableFlClashIntegration {
+        if enableFlClashIntegration && !loadFailed {
             _ = try? writeLocalArtifacts()
+            refreshInstalledApps()
+        } else if enableFlClashIntegration {
             refreshInstalledApps()
         }
     }
@@ -70,16 +73,32 @@ public final class RuleStore: ObservableObject {
         try? fm.createDirectory(at: rulesetsDirectory, withIntermediateDirectories: true)
     }
 
-    public func loadConfigFromDisk() {
+    @discardableResult
+    public func loadConfigFromDisk() -> Bool {
         guard FileManager.default.fileExists(atPath: rulesFileURL.path),
-              let data = try? Data(contentsOf: rulesFileURL),
-              let decoded = try? JSONDecoder().decode(PersistedConfig.self, from: data) else {
-            return
+              let data = try? Data(contentsOf: rulesFileURL) else {
+            return false
         }
-        config = decoded
-        lastAppliedAppRules = decoded.appRules
-        lastAppliedGeneralRules = decoded.generalRules
-        hasUnsavedChanges = false
+        do {
+            let decoded = try JSONDecoder().decode(PersistedConfig.self, from: data)
+            config = decoded
+            lastAppliedAppRules = decoded.appRules
+            lastAppliedGeneralRules = decoded.generalRules
+            hasUnsavedChanges = false
+            return false
+        } catch {
+            let fmt = DateFormatter()
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.dateFormat = "yyyyMMdd-HHmmss"
+            let backupURL = dataDirectory.appendingPathComponent("rules.json.corrupt.\(fmt.string(from: Date()))")
+            try? data.write(to: backupURL, options: .atomic)
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: NSNumber(value: Int16(0o600))],
+                ofItemAtPath: backupURL.path
+            )
+            setStatus("读取规则配置失败，已备份损坏文件至 \(backupURL.lastPathComponent)：\(error.localizedDescription)", isError: true)
+            return true
+        }
     }
 
     public func saveConfigToDisk() throws {
@@ -555,10 +574,13 @@ public final class RuleStore: ObservableObject {
     // MARK: - Installed App Discovery
 
     public func refreshInstalledApps() {
+        guard !isRefreshingApps else { return }
+        isRefreshingApps = true
         Task.detached(priority: .userInitiated) {
             let apps = AppScanner.scanInstalledApps()
             await MainActor.run {
                 self.installedApps = apps
+                self.isRefreshingApps = false
             }
         }
     }
@@ -909,6 +931,20 @@ public final class RuleStore: ObservableObject {
     public func setCloseAffectedConnectionsOnApply(_ enabled: Bool) {
         config.closeAffectedConnectionsOnApply = enabled
         try? saveConfigToDisk()
+    }
+
+    public func setFindProcessMode(_ mode: String) async {
+        let normalized = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normalized == "always" || normalized == "strict" || normalized == "off" else {
+            setStatus("不支持的进程查找模式：\(mode)", isError: true)
+            return
+        }
+        let client = makeClient()
+        do {
+            try await client.setFindProcessMode(normalized)
+        } catch {
+            setStatus("切换进程查找模式失败：\(error.localizedDescription)", isError: true)
+        }
     }
 
     /// Only closes connections belonging to app rules or general rule buckets that actually changed

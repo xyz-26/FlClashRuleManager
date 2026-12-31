@@ -3,10 +3,16 @@ import FlClashRuleManagerCore
 
 struct ConnectionsView: View {
     @ObservedObject var store: RuleStore
+    @ObservedObject var probeStore: NodeProbeStore
     @State private var searchText = ""
     @State private var autoRefresh = true
+    @State private var isTogglingProcessMode = false
     @State private var pendingRule: AppRule?
     @State private var showCloseAllConfirm = false
+
+    private var findProcessMode: String {
+        (probeStore.runtimeInfo?.findProcessMode ?? "").lowercased()
+    }
 
     private var filteredConnections: [ClashConnection] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -39,6 +45,38 @@ struct ConnectionsView: View {
                     .foregroundColor(.secondary)
 
                 Spacer()
+
+                HStack(spacing: 6) {
+                    Text("进程查找")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Picker("", selection: Binding<String>(
+                        get: { findProcessMode.isEmpty ? "strict" : findProcessMode },
+                        set: { newVal in
+                            guard newVal != findProcessMode, !isTogglingProcessMode else { return }
+                            isTogglingProcessMode = true
+                            Task {
+                                await store.setFindProcessMode(newVal)
+                                await probeStore.refreshRuntimeInfo(
+                                    controllerURL: store.config.controllerURL,
+                                    controllerSecret: store.config.controllerSecret
+                                )
+                                await store.refreshConnections()
+                                isTogglingProcessMode = false
+                            }
+                        }
+                    )) {
+                        Text("关闭").tag("off")
+                        Text("按需").tag("strict")
+                        Text("始终").tag("always")
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 136)
+                    .disabled(!store.isControllerConnected || isTogglingProcessMode)
+                }
+                .help("进程查找模式（Mihomo find-process-mode）：关闭(off)不解析进程；按需(strict)仅在存在进程规则时解析；始终(always)解析全部新连接。仅对新连接生效，重启 FlClash 后恢复 FlClash 原设置。")
 
                 Toggle("2 秒自动刷新", isOn: $autoRefresh)
                     .toggleStyle(.switch)

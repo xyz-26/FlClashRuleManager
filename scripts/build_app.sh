@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="FlClashRuleManager"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.2.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-1}"
 BUNDLE_ID="${BUNDLE_ID:-io.github.flclash-rule-manager}"
 UNIVERSAL=0
@@ -33,14 +33,30 @@ CONTENTS="$APP_BUNDLE/Contents"
 
 cd "$ROOT_DIR"
 
+DEV_DIR="$(xcode-select -p 2>/dev/null || true)"
+CLT_SDKS="/Library/Developer/CommandLineTools/SDKs"
+if [ -z "${SDKROOT:-}" ] && [[ "$DEV_DIR" != *.app/Contents/Developer ]] && [ -d "$CLT_SDKS" ]; then
+    DEFAULT_SDK="$(readlink "$CLT_SDKS/MacOSX.sdk" 2>/dev/null || true)"
+    PLUGIN_DIR="/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins"
+    if [[ "$DEFAULT_SDK" == MacOSX27* ]] && [ ! -f "$PLUGIN_DIR/libSwiftUIMacros.dylib" ]; then
+        FALLBACK_SDK="$(ls -d "$CLT_SDKS"/MacOSX26*.sdk 2>/dev/null | sort -V | tail -n 1 || true)"
+        if [ -n "$FALLBACK_SDK" ]; then
+            export SDKROOT="$FALLBACK_SDK"
+            echo "==> CLT lacks SwiftUIMacros for $DEFAULT_SDK; using compatible SDK: $SDKROOT"
+        fi
+    fi
+fi
+
 if [ "$UNIVERSAL" -eq 1 ]; then
     ARCH_LABEL="universal"
     echo "==> Building universal release binary (arm64 + x86_64)..."
     swift build -c release --arch arm64
-    swift build -c release --arch x86_64
     ARM_BIN="$(swift build -c release --arch arm64 --show-bin-path)/$APP_NAME"
+    cp "$ARM_BIN" "$ROOT_DIR/.build/$APP_NAME-arm64"
+    swift build -c release --arch x86_64
     X86_BIN="$(swift build -c release --arch x86_64 --show-bin-path)/$APP_NAME"
-    lipo -create "$ARM_BIN" "$X86_BIN" -output "$ROOT_DIR/.build/$APP_NAME-universal"
+    cp "$X86_BIN" "$ROOT_DIR/.build/$APP_NAME-x86_64"
+    lipo -create "$ROOT_DIR/.build/$APP_NAME-arm64" "$ROOT_DIR/.build/$APP_NAME-x86_64" -output "$ROOT_DIR/.build/$APP_NAME-universal"
     BINARY_PATH="$ROOT_DIR/.build/$APP_NAME-universal"
 else
     ARCH_LABEL="$(uname -m)"

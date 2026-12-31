@@ -48,6 +48,7 @@ public struct ProxyGroupDetail: Identifiable, Sendable, Equatable {
 
 public struct ClashRuntimeInfo: Sendable, Equatable {
     public let mode: String
+    public let findProcessMode: String
     public let mixedPort: Int
     public let httpPort: Int
     public let socksPort: Int
@@ -56,6 +57,7 @@ public struct ClashRuntimeInfo: Sendable, Equatable {
 
     public init(
         mode: String,
+        findProcessMode: String = "",
         mixedPort: Int,
         httpPort: Int,
         socksPort: Int,
@@ -63,6 +65,7 @@ public struct ClashRuntimeInfo: Sendable, Equatable {
         activeNodeName: String
     ) {
         self.mode = mode
+        self.findProcessMode = findProcessMode
         self.mixedPort = mixedPort
         self.httpPort = httpPort
         self.socksPort = socksPort
@@ -167,6 +170,7 @@ public struct ClashControllerClient {
         }
 
         let mode = (cfgObj["mode"] as? String) ?? "unknown"
+        let findProcessMode = (cfgObj["find-process-mode"] as? String) ?? ""
         let mixedPort = (cfgObj["mixed-port"] as? NSNumber)?.intValue ?? 0
         let httpPort = (cfgObj["port"] as? NSNumber)?.intValue ?? 0
         let socksPort = (cfgObj["socks-port"] as? NSNumber)?.intValue ?? 0
@@ -206,12 +210,20 @@ public struct ClashControllerClient {
 
         return ClashRuntimeInfo(
             mode: mode,
+            findProcessMode: findProcessMode,
             mixedPort: mixedPort,
             httpPort: httpPort,
             socksPort: socksPort,
             activeExitChain: chain,
             activeNodeName: activeNodeName
         )
+    }
+
+    public func setFindProcessMode(_ mode: String) async throws {
+        var req = try makeRequest(path: "/configs", method: "PATCH")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["find-process-mode": mode], options: [])
+        _ = try await perform(req)
     }
 
     public func fetchProxyTargets() async throws -> ProxyTargets {

@@ -214,6 +214,7 @@ struct AppPickerSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var searchText = ""
+    @State private var pastedPath = ""
     @State private var selectedPaths: Set<String> = []
     @State private var matchMode: AppMatchMode = .processPathWildcard
     @State private var target: String = "DIRECT"
@@ -235,16 +236,44 @@ struct AppPickerSheet: View {
                 Text("选择应用程序")
                     .font(.title3.weight(.semibold))
                 Spacer()
-                Button("选择其他文件...") {
+                Button("选择文件...") {
                     pickCustomFile()
                 }
-                Button("重新扫描") {
-                    store.refreshInstalledApps()
+                Button("选择目录...") {
+                    pickCustomFolder()
                 }
+                Button {
+                    store.refreshInstalledApps()
+                } label: {
+                    if store.isRefreshingApps {
+                        HStack(spacing: 4) {
+                            ProgressView().controlSize(.small)
+                            Text("扫描中...")
+                        }
+                    } else {
+                        Text("重新扫描")
+                    }
+                }
+                .disabled(store.isRefreshingApps)
             }
             .padding()
 
             Divider()
+
+            HStack(spacing: 8) {
+                TextField("直接粘贴路径（支持 .app、目录、二进制文件或带引号路径）...", text: $pastedPath)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.callout, design: .monospaced))
+                    .onSubmit {
+                        addFromPastedPath()
+                    }
+                Button("按路径添加") {
+                    addFromPastedPath()
+                }
+                .disabled(AppScanner.cleanPastedPath(pastedPath).isEmpty)
+            }
+            .padding(.horizontal)
+            .padding(.top, 10)
 
             HStack(spacing: 12) {
                 TextField("搜索应用名、可执行文件名或 Bundle ID...", text: $searchText)
@@ -359,6 +388,18 @@ struct AppPickerSheet: View {
         dismiss()
     }
 
+    private func addFromPastedPath() {
+        let lines = pastedPath
+            .components(separatedBy: .newlines)
+            .map { AppScanner.cleanPastedPath($0) }
+            .filter { !$0.isEmpty }
+        let rules = lines.compactMap { AppScanner.makeRuleFromPath($0, preferredMode: nil, target: target) }
+        guard !rules.isEmpty else { return }
+        store.addAppRules(rules)
+        store.setStatus("已按路径添加 \(rules.count) 条应用规则，点击「应用并热更新」生效", isError: false)
+        dismiss()
+    }
+
     private func pickCustomFile() {
         let panel = NSOpenPanel()
         panel.title = "选择应用程序或可执行文件"
@@ -367,31 +408,30 @@ struct AppPickerSheet: View {
         panel.allowsMultipleSelection = true
         guard panel.runModal() == .OK else { return }
 
-        var rules: [AppRule] = []
-        for url in panel.urls {
-            if url.pathExtension.lowercased() == "app",
-               let app = AppScanner.inspectAppBundle(at: url) {
-                rules.append(AppRule(
-                    displayName: app.name,
-                    appBundlePath: app.bundlePath,
-                    matchMode: .processPathWildcard,
-                    content: app.wildcardPath,
-                    target: target
-                ))
-            } else {
-                let resolvedPath = url.resolvingSymlinksInPath().standardizedFileURL.path
-                rules.append(AppRule(
-                    displayName: url.lastPathComponent,
-                    appBundlePath: AppScanner.extractAppBundleRoot(from: resolvedPath),
-                    matchMode: .processPath,
-                    content: resolvedPath,
-                    target: target
-                ))
-            }
+        let rules = panel.urls.compactMap {
+            AppScanner.makeRuleFromPath($0.path, preferredMode: nil, target: target)
         }
         if !rules.isEmpty {
             store.addAppRules(rules)
             store.setStatus("已添加 \(rules.count) 条应用规则，点击「应用并热更新」生效", isError: false)
+            dismiss()
+        }
+    }
+
+    private func pickCustomFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "选择应用所在目录（将生成该目录通配规则）"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        guard panel.runModal() == .OK else { return }
+
+        let rules = panel.urls.compactMap {
+            AppScanner.makeRuleFromPath($0.path + "/", preferredMode: .processPathWildcard, target: target)
+        }
+        if !rules.isEmpty {
+            store.addAppRules(rules)
+            store.setStatus("已按目录添加 \(rules.count) 条应用规则，点击「应用并热更新」生效", isError: false)
             dismiss()
         }
     }
@@ -440,8 +480,21 @@ struct AppRuleEditorSheet: View {
                             Text(mode.displayName).tag(mode)
                         }
                     }
-                    TextField("匹配值", text: $rule.content, prompt: Text("/Applications/App.app/* 或 进程名"))
+                    TextField("匹配值", text: $rule.content, prompt: Text("/Applications/App.app/* 或 进程名（支持直接粘贴带引号路径）"))
                         .font(.system(.body, design: .monospaced))
+                    HStack(spacing: 8) {
+                        Button("选文件...") {
+                            pickIntoRuleField(chooseDirectory: false)
+                        }
+                        .controlSize(.small)
+                        Button("选目录...") {
+                            pickIntoRuleField(chooseDirectory: true)
+                        }
+                        .controlSize(.small)
+                        Text("也可直接粘贴 Finder / 终端复制的路径")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
                     LabeledContent("目标策略") {
                         TargetPickerButton(
                             selection: $rule.target,
@@ -529,18 +582,43 @@ struct AppRuleEditorSheet: View {
                 Button("取消") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button("保存") {
+                    let cleaned = AppScanner.cleanPastedPath(rule.content)
+                    rule.content = cleaned
                     if rule.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        rule.displayName = rule.content
+                        rule.displayName = cleaned
                     }
                     onSave(rule)
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!RuleValidator.validate(appRule: rule).isEmpty)
+                .disabled(!RuleValidator.validate(appRule: {
+                    var copy = rule
+                    copy.content = AppScanner.cleanPastedPath(copy.content)
+                    return copy
+                }()).isEmpty)
                 .keyboardShortcut(.defaultAction)
             }
             .padding()
         }
-        .frame(width: 640, height: 560)
+        .frame(width: 640, height: 590)
+    }
+
+    private func pickIntoRuleField(chooseDirectory: Bool) {
+        let panel = NSOpenPanel()
+        panel.title = chooseDirectory ? "选择应用所在目录" : "选择应用程序或可执行文件"
+        panel.canChooseFiles = !chooseDirectory
+        panel.canChooseDirectories = chooseDirectory
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        let raw = chooseDirectory ? url.path + "/" : url.path
+        if let inferred = AppScanner.makeRuleFromPath(raw, preferredMode: nil, target: rule.target) {
+            rule.content = inferred.content
+            rule.matchMode = inferred.matchMode
+            rule.appBundlePath = inferred.appBundlePath
+            if rule.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                rule.displayName = inferred.displayName
+            }
+        }
     }
 }
